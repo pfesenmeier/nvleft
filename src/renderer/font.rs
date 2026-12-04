@@ -6,7 +6,14 @@ use cosmic_text::{
     Attrs, Buffer, CacheKey, CacheKeyFlags, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 
+#[cfg(not(target_os = "macos"))]
 const FALLBACK_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas"];
+#[cfg(target_os = "macos")]
+const FALLBACK_FAMILIES: &[&str] = &["Menlo", "Monaco"];
+
+// Logical pixels per point. Windows lays out text at 96 dpi, macOS at 72,
+// so 12pt matches what other apps on the same system show.
+pub const PX_PER_PT: f32 = if cfg!(target_os = "macos") { 1.0 } else { 96.0 / 72.0 };
 const DEFAULT_SIZE_PT: f32 = 12.0;
 const SHAPE_CACHE_LIMIT: usize = 50_000;
 
@@ -150,7 +157,7 @@ impl Fonts {
         self.family = self.resolve_family(&request.families);
         self.weight = request.weight.clamp(100, 900);
         self.hinting = request.hinting;
-        self.size_px = (request.size_pt * 96.0 / 72.0 * scale as f32).max(1.0);
+        self.size_px = (request.size_pt * PX_PER_PT * scale as f32).max(1.0);
         self.metrics = self.compute_metrics(request.linespace * scale as f32);
         self.buffer
             .set_metrics(Metrics::new(self.size_px, self.metrics.height));

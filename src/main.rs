@@ -49,6 +49,13 @@ fn main() -> Result<()> {
     if config.hidden {
         snapshot::install(&mut builder);
     }
+    // winit's default menu quits with Cmd+Q right away, unsaved buffers or not.
+    // Without it Cmd+Q reaches the window and asks Neovim with `:confirm qa`.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
     let event_loop = builder.build()?;
     #[cfg(windows)]
     snapshot::set_proxy(event_loop.create_proxy());

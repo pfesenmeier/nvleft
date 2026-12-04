@@ -1,4 +1,4 @@
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub enum Clip {
     Text(String),
     Image(Vec<u8>),
@@ -96,7 +96,46 @@ unsafe fn read_image() -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn read() -> Option<Clip> {
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    };
+
+    unsafe {
+        let board = NSPasteboard::generalPasteboard();
+        if let Some(text) = board.stringForType(NSPasteboardTypeString) {
+            let text = text.to_string();
+            if !text.is_empty() {
+                return Some(Clip::Text(text));
+            }
+        }
+        if let Some(png) = board.dataForType(NSPasteboardTypePNG) {
+            return Some(Clip::Image(png.bytes().to_vec()));
+        }
+        let tiff = board.dataForType(NSPasteboardTypeTIFF)?;
+        match tiff_to_png(tiff.bytes()) {
+            Ok(png) => Some(Clip::Image(png)),
+            Err(err) => {
+                log::warn!("clipboard image: {err}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn tiff_to_png(tiff: &[u8]) -> Result<Vec<u8>, String> {
+    let image = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff)
+        .map_err(|e| e.to_string())?;
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(png)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read() -> Option<Clip> {
     None
 }

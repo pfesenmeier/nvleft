@@ -1,4 +1,5 @@
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::event::Modifiers;
+use winit::keyboard::{Key, ModifiersKeyState, ModifiersState, NamedKey};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -6,6 +7,8 @@ pub struct Mods {
     pub shift: bool,
     pub alt: bool,
     pub logo: bool,
+    // macOS: the held Option key types characters (é, ∆, ...) instead of acting as Alt.
+    pub option_text: bool,
 }
 
 impl From<ModifiersState> for Mods {
@@ -15,11 +18,76 @@ impl From<ModifiersState> for Mods {
             shift: m.shift_key(),
             alt: m.alt_key(),
             logo: m.super_key(),
+            option_text: false,
+        }
+    }
+}
+
+// Which Option keys act as Alt (Meta) on macOS. The others type characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionAsAlt {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+impl OptionAsAlt {
+    pub const NAMES: &[&str] = &["both", "left", "right", "none"];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => Self::None,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "both" => Self::Both,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Both => "both",
         }
     }
 }
 
 impl Mods {
+    pub fn new(m: &Modifiers, option_as_alt: OptionAsAlt) -> Self {
+        let mut mods = Self::from(m.state());
+        if cfg!(target_os = "macos") && mods.alt {
+            let left = m.lalt_state() == ModifiersKeyState::Pressed;
+            let right = m.ralt_state() == ModifiersKeyState::Pressed;
+            mods.option_text = match option_as_alt {
+                OptionAsAlt::None => true,
+                OptionAsAlt::Left => !left,
+                OptionAsAlt::Right => !right,
+                OptionAsAlt::Both => false,
+            };
+        }
+        mods
+    }
+
+    // The modifier of GUI shortcuts (zoom, paste, preview, links): Cmd on macOS, Ctrl elsewhere.
+    pub fn primary(self) -> bool {
+        if cfg!(target_os = "macos") { self.logo } else { self.ctrl }
+    }
+
+    // Only the primary modifier, possibly with Shift.
+    pub fn primary_only(self) -> bool {
+        self.primary() && !self.alt && if cfg!(target_os = "macos") { !self.ctrl } else { !self.logo }
+    }
+
+    // Typed text that goes to Neovim as is, despite the modifiers held.
+    fn types_text(self) -> bool {
+        let altgr = self.ctrl && self.alt && !self.logo;
+        let option = self.option_text && !self.ctrl && !self.logo;
+        altgr || option || !(self.ctrl || self.alt || self.logo)
+    }
+
     fn prefix(self, with_shift: bool) -> String {
         let mut p = String::new();
         if self.ctrl {
@@ -65,8 +133,7 @@ pub fn translate(key: &Key, text: Option<&str>, mods: Mods) -> Option<String> {
         }
         Key::Unidentified(_) => {
             let text = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))?;
-            let altgr = mods.ctrl && mods.alt && !mods.logo;
-            (altgr || !(mods.ctrl || mods.alt || mods.logo)).then(|| escape_text(text))
+            mods.types_text().then(|| escape_text(text))
         }
         _ => None,
     }
@@ -74,9 +141,8 @@ pub fn translate(key: &Key, text: Option<&str>, mods: Mods) -> Option<String> {
 
 fn character(key_char: char, text: Option<&str>, mods: Mods) -> String {
     let printable = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
-    let altgr = mods.ctrl && mods.alt && !mods.logo;
     if let Some(text) = printable
-        && (altgr || !(mods.ctrl || mods.alt || mods.logo))
+        && mods.types_text()
     {
         return escape_text(text);
     }
@@ -152,6 +218,7 @@ mod tests {
         shift: false,
         alt: false,
         logo: false,
+        option_text: false,
     };
     const CTRL: Mods = Mods { ctrl: true, ..NONE };
     const SHIFT: Mods = Mods {
@@ -218,6 +285,39 @@ mod tests {
         assert_eq!(t(ch("@"), Some("@"), ALTGR).as_deref(), Some("@"));
         assert_eq!(t(ch("["), Some("["), ALTGR).as_deref(), Some("["));
         assert_eq!(t(ch("a"), None, ALTGR).as_deref(), Some("<C-A-a>"));
+    }
+
+    #[test]
+    fn option_types_text_on_macos() {
+        let option = Mods {
+            option_text: true,
+            ..ALT
+        };
+        assert_eq!(t(ch("∆"), Some("∆"), option).as_deref(), Some("∆"));
+        assert_eq!(t(ch("j"), Some("j"), ALT).as_deref(), Some("<A-j>"));
+        let cmd = Mods {
+            logo: true,
+            ..option
+        };
+        assert_eq!(t(ch("j"), Some("j"), cmd).as_deref(), Some("<A-D-j>"));
+    }
+
+    #[test]
+    fn cmd_keys() {
+        let cmd = Mods { logo: true, ..NONE };
+        assert_eq!(t(ch("s"), Some("s"), cmd).as_deref(), Some("<D-s>"));
+        assert_eq!(
+            t(ch("Z"), Some("Z"), Mods { shift: true, ..cmd }).as_deref(),
+            Some("<D-Z>")
+        );
+    }
+
+    #[test]
+    fn option_as_alt_names() {
+        for name in OptionAsAlt::NAMES {
+            assert_eq!(OptionAsAlt::parse(name).unwrap().name(), *name);
+        }
+        assert_eq!(OptionAsAlt::parse("meta"), None);
     }
 
     #[test]

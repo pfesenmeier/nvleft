@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 
+use crate::input::OptionAsAlt;
 use crate::renderer::raster::Antialias;
 
 #[derive(Debug, Clone)]
@@ -32,6 +33,7 @@ pub struct Config {
     pub preview_width: f32,
     pub preview_font: Option<String>,
     pub preview_font_size: Option<f32>,
+    pub option_as_alt: OptionAsAlt,
     pub nvim: NvimLaunch,
     pub file: Option<std::path::PathBuf>,
 }
@@ -93,6 +95,7 @@ impl Default for Config {
             preview_width: 0.45,
             preview_font: None,
             preview_font_size: None,
+            option_as_alt: OptionAsAlt::Both,
             nvim: NvimLaunch::default(),
             file: None,
         }
@@ -105,7 +108,7 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --log <filter>          log filter, e.g. \"info\" or \"warn,nvright=debug\"
   --present-mode <mode>   fifo | fifo-relaxed | mailbox | immediate (default: mailbox if available, else fifo)
   --bg <#rrggbb>          initial background color
-  --font <family>         font (default: from 'guifont', then Cascadia Mono)
+  --font <family>         font (default: from 'guifont', then Cascadia Mono, Menlo on macOS)
   --font-size <points>    font size (default: from 'guifont', then 12)
   --antialias <mode>      subpixel | grayscale (default: subpixel, if ClearType is on)
   --font-weight <weight>  text weight, 100-900 (default: from 'guifont' :wNNN, then 400)
@@ -124,30 +127,33 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --no-multicursor        leave Neovim 0.13 multicursors as highlighted cells
   --backdrop <0-1>        dimming behind a focused float, 0 = off (default: 0.3)
   --opacity <0.1-1>       opacity of the default background, text stays opaque (default: 1)
-  --blur                  blur what's behind the window (Windows 11 acrylic, needs opacity < 1)
+  --blur                  blur what's behind the window (Windows 11 acrylic or macOS, needs opacity < 1)
   --background-image <path>  image under the text, scaled to cover the window
   --background-image-opacity <0-1>  how much of it shows through the background (default: 0.2)
   --hidden                for automated tests: never shown or focused, no window.toml,
                           a posted WM_APP+0x52 (wParam = n) saves %TEMP%\\re_snap_<pid>_<n>.png
   --preview-width <0.2-0.8>  width of the markdown preview panel (default: 0.45)
-  --preview-font <family>    font of the preview (default: Segoe UI)
+  --preview-font <family>    font of the preview (default: Segoe UI, Helvetica Neue on macOS)
   --preview-font-size <points> text size of the preview (default: the editor's)
+  --option-as-alt <keys>  macOS: both | left | right | none, which Option keys are Alt
+                          in mappings, the others type characters like é (default: both)
 
   --nvim <path>           nvim executable (default: nvim)
   --wsl <path>            WSL executable (default: wsl.exe)
   --distro <name>         WSL distro (default: from the current directory)
   --cwd <path>            working directory (default: from the current directory)
-  --shell <path>          start nvim through this login shell (e.g. /bin/zsh)
+  --shell <path>          start nvim through this login shell (e.g. /bin/zsh;
+                          default on macOS: $SHELL, for Homebrew's PATH)
   --no-wsl                start nvim directly, without wsl.exe
   --config <path>         configuration file (default: see below)
   -h, --help              show this message
 
 The same options (without --) can go in config.toml, in
-%APPDATA%\\nvright\\ on Windows or ~/.config/nvright/ on Linux;
+%APPDATA%\\nvright\\ on Windows or ~/.config/nvright/ on macOS and Linux;
 the command line wins. E.g.:  font = \"FiraCode Nerd Font\"
 font-weight = 500,  latency = true,  args = [\"-u\", \"~/alt.lua\"].
 
-useful environment variables: WGPU_BACKEND=dx12|vulkan|gl";
+useful environment variables: WGPU_BACKEND=dx12|vulkan|metal|gl";
 
 impl Config {
     pub fn load(args: impl IntoIterator<Item = String>) -> Result<Self> {
@@ -179,9 +185,15 @@ impl Config {
             }
         }
         config.apply_args(args)?;
-        if cfg!(windows) && !config.nvim.no_wsl {
+        if !cfg!(windows) {
+            config.nvim.no_wsl = true;
+            #[cfg(target_os = "macos")]
+            if config.nvim.cwd.is_none() {
+                config.nvim.cwd = finder_cwd();
+            }
+        } else if !config.nvim.no_wsl {
             config.nvim.infer_wsl_location();
-        } else if cfg!(windows) && config.nvim.shell.as_deref().is_some_and(|s| s.starts_with('/')) {
+        } else if config.nvim.shell.as_deref().is_some_and(|s| s.starts_with('/')) {
             config.nvim.shell = None;
         }
         Ok(config)
@@ -314,6 +326,7 @@ impl Config {
             "preview-width" => self.preview_width.to_string(),
             "preview-font" => opt(&self.preview_font),
             "preview-font-size" => num(self.preview_font_size),
+            "option-as-alt" => self.option_as_alt.name().into(),
             "shell" => opt(&self.nvim.shell),
             "nvim" => self.nvim.nvim.clone(),
             _ => return None,
@@ -349,6 +362,7 @@ impl Config {
             "preview-width" => self.preview_width = d.preview_width,
             "preview-font" => self.preview_font = d.preview_font,
             "preview-font-size" => self.preview_font_size = d.preview_font_size,
+            "option-as-alt" => self.option_as_alt = d.option_as_alt,
             "shell" => self.nvim.shell = d.nvim.shell,
             "nvim" => self.nvim.nvim = d.nvim.nvim,
             _ => {}
@@ -436,6 +450,11 @@ impl Config {
                         .with_context(|| format!("invalid size: {value}"))?,
                 )
             }
+            "option-as-alt" => {
+                self.option_as_alt = OptionAsAlt::parse(value).with_context(|| {
+                    format!("invalid option-as-alt: {value} (both, left, right, none)")
+                })?
+            }
             "nvim" => self.nvim.nvim = value.to_string(),
             "wsl" => self.nvim.wsl = value.to_string(),
             "distro" => self.nvim.distro = Some(value.to_string()),
@@ -464,6 +483,16 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
         let _ = std::fs::rename(&old, &dir);
     }
     Some(dir)
+}
+
+// Apps opened from the Finder or the Dock start in /: use the home folder instead.
+#[cfg(target_os = "macos")]
+fn finder_cwd() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    if cwd != std::path::Path::new("/") {
+        return None;
+    }
+    std::env::var("HOME").ok()
 }
 
 pub fn parse_weight(value: &str) -> Result<u16> {

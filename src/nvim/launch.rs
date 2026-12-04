@@ -21,36 +21,71 @@ fn wsl_command(launch: &NvimLaunch) -> Command {
     if let Some(cwd) = &launch.cwd {
         cmd.args(["--cd", cwd]);
     }
-    cmd.arg("-e").arg(program(launch));
-    nvim_args(&mut cmd, launch);
+    cmd.arg("-e").arg(program(launch, launch.shell.as_deref()));
+    nvim_args(&mut cmd, launch, launch.shell.is_some());
     cmd
 }
 
 fn native_command(launch: &NvimLaunch) -> Command {
-    let mut cmd = Command::new(program(launch));
-    nvim_args(&mut cmd, launch);
+    let shell = native_shell(launch);
+    let mut cmd = Command::new(program(launch, shell.as_deref()));
+    nvim_args(&mut cmd, launch, shell.is_some());
     if let Some(cwd) = &launch.cwd {
         cmd.current_dir(cwd);
     }
     cmd
 }
 
-fn program(launch: &NvimLaunch) -> &str {
-    launch.shell.as_deref().unwrap_or(&launch.nvim)
+fn program<'a>(launch: &'a NvimLaunch, shell: Option<&'a str>) -> &'a str {
+    shell.unwrap_or(&launch.nvim)
 }
 
-fn nvim_args(cmd: &mut Command, launch: &NvimLaunch) {
-    if launch.shell.is_some() {
+// The shell nvim starts from when it runs on this machine. Apps opened from
+// the Finder or the Dock get a bare PATH without Homebrew, so on macOS nvim
+// goes through the user's login shell unless another one is configured.
+fn native_shell(launch: &NvimLaunch) -> Option<String> {
+    if launch.shell.is_some() || !cfg!(target_os = "macos") {
+        return launch.shell.clone();
+    }
+    Some(login_shell(std::env::var("SHELL").ok()))
+}
+
+// The command line below is POSIX sh, so shells like fish or nu fall back to zsh.
+fn login_shell(shell: Option<String>) -> String {
+    const POSIX: &[&str] = &["sh", "bash", "zsh", "ksh", "dash"];
+    shell
+        .filter(|s| {
+            let name = s.rsplit('/').next().unwrap_or_default();
+            s.starts_with('/') && POSIX.contains(&name)
+        })
+        .unwrap_or_else(|| "/bin/zsh".to_string())
+}
+
+fn nvim_args(cmd: &mut Command, launch: &NvimLaunch, through_shell: bool) {
+    if through_shell {
         cmd.args(["-lc", r#"exec "$0" --embed "$@""#])
             .arg(&launch.nvim);
     } else {
         cmd.arg("--embed");
     }
     cmd.args(["--cmd", GUI_SETUP]);
+    if cfg!(target_os = "macos") {
+        cmd.args(["--cmd", MAC_KEYS]);
+    }
     cmd.args(&launch.args);
 }
 
 const GUI_SETUP: &str = "let g:nvright = 1 | set title";
+
+// Cmd shortcuts Mac users expect. Set before the user's config, which can
+// remap them. Cmd+V is handled by the GUI so it pastes images too.
+const MAC_KEYS: &str = "lua local m = vim.keymap.set; \
+m('x', '<D-c>', '\"+y', { desc = 'Copy' }); \
+m('x', '<D-x>', '\"+d', { desc = 'Cut' }); \
+m('n', '<D-a>', 'ggVG', { desc = 'Select all' }); \
+m({ 'n', 'i', 'x' }, '<D-s>', '<Cmd>update<CR>', { desc = 'Save' }); \
+m({ 'n', 'i' }, '<D-z>', '<Cmd>undo<CR>', { desc = 'Undo' }); \
+m({ 'n', 'i' }, '<D-Z>', '<Cmd>redo<CR>', { desc = 'Redo' })";
 
 const BRIDGE: &str = "local uv = vim.uv; os.remove(arg[0]); \
 local s, i, o = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false); \
@@ -79,8 +114,18 @@ pub fn bridge_command(launch: &NvimLaunch, addr: &str) -> Option<Command> {
         cmd.args(["--clean", "--headless", "-l"]).arg(script).arg(addr);
         return Some(finish(cmd));
     } else {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c");
+        let mut cmd = match native_shell(launch) {
+            Some(shell) => {
+                let mut cmd = Command::new(shell);
+                cmd.arg("-lc");
+                cmd
+            }
+            None => {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c");
+                cmd
+            }
+        };
         cmd.arg(BRIDGE_SH).arg(BRIDGE).arg(&launch.nvim).arg(addr);
         return Some(finish(cmd));
     };
@@ -179,6 +224,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn gui_setup_comes_before_user_args() {
         let launch = NvimLaunch {
@@ -192,7 +238,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn bridge_runs_the_lua_script_with_nvim() {
         let launch = NvimLaunch {
@@ -208,6 +254,31 @@ mod tests {
         assert!(
             !BRIDGE.contains('"'),
             "the bridge must travel as one argument"
+        );
+    }
+
+    #[test]
+    fn login_shell_is_posix() {
+        assert_eq!(login_shell(Some("/bin/bash".into())), "/bin/bash");
+        assert_eq!(login_shell(Some("/opt/homebrew/bin/zsh".into())), "/opt/homebrew/bin/zsh");
+        assert_eq!(login_shell(Some("/opt/homebrew/bin/fish".into())), "/bin/zsh");
+        assert_eq!(login_shell(Some("/opt/homebrew/bin/nu".into())), "/bin/zsh");
+        assert_eq!(login_shell(Some("zsh".into())), "/bin/zsh");
+        assert_eq!(login_shell(None), "/bin/zsh");
+    }
+
+    #[test]
+    fn shell_wraps_nvim() {
+        let launch = NvimLaunch {
+            shell: Some("/bin/zsh".into()),
+            no_wsl: true,
+            ..NvimLaunch::default()
+        };
+        let cmd = command(&launch);
+        assert_eq!(cmd.as_std().get_program(), "/bin/zsh");
+        assert_eq!(
+            args(&cmd)[..4],
+            ["-lc", r#"exec "$0" --embed "$@""#, "nvim", "--cmd"]
         );
     }
 

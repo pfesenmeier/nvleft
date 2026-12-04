@@ -101,7 +101,8 @@ The longer story is [on my blog](https://johnright.github.io/posts/nvright-laten
 
 ## Requirements
 
-- Windows 10/11 with a Vulkan or DX12 GPU.
+- Windows 10/11 with a Vulkan or DX12 GPU, or macOS 11 or newer (see
+  [macOS](#macos)).
 - WSL with Neovim 0.12.5 or newer installed in the distro (tested with 0.12.6
   and the 0.13 nightly).
 - A Nerd Font if your config uses icons.
@@ -134,6 +135,43 @@ The release build is installed to `%LOCALAPPDATA%\nvright\bin\`, plus a
 Launch that copy. An `.exe` run from the WSL filesystem is sometimes a stale
 cached version. Installing fails while an instance is running, since Windows
 locks the file.
+
+## macOS
+
+This fork also runs natively on macOS (Apple silicon or Intel), with Neovim
+installed on the Mac itself, e.g. `brew install neovim`. Build on the Mac:
+
+```sh
+scripts/build-mac.sh             # target/release/nvright.app
+scripts/build-mac.sh --install   # also copies it to ~/Applications
+```
+
+Differences from Windows:
+
+- Text goes through the cross-platform rasterizer (swash) on Metal, with
+  grayscale antialiasing like the rest of macOS. Font sizes use the Mac's
+  72 dpi, so `h12` in `guifont` is the size Terminal shows for 12pt. The
+  fallback font is Menlo.
+- Neovim starts through your login shell (`$SHELL -l`, zsh if that shell is
+  fish or nu) so Homebrew's `PATH` is there even when nvright is opened from
+  the Finder or the Dock. Set `shell` in `config.toml` to use another one.
+  Opened from the Finder, it starts in your home folder.
+- GUI shortcuts use Cmd instead of Ctrl: Cmd+V pastes (text or an image),
+  Cmd+Shift+M toggles the preview, Cmd+=/-/0 and pinch zoom, Cmd+click
+  follows links, Cmd while dropping a file opens a split. Cmd+Q asks Neovim
+  (`:confirm qa`), Cmd+N opens a new window, Cmd+M minimizes, Cmd+H hides,
+  Cmd+Ctrl+F is full screen.
+- Cmd+C/X in visual mode copy and cut to the system clipboard, Cmd+A selects
+  all, Cmd+S saves, Cmd+Z and Cmd+Shift+Z undo and redo. These are ordinary
+  mappings made before your config loads, so you can remap them. Every other
+  Cmd key reaches Neovim as `<D-...>`.
+- Both Option keys are Alt, so `<A-j>` mappings work. With
+  `option-as-alt = "left"` the right Option key types characters like é again
+  (`right` and `none` work too).
+- `opacity` and `blur` work, the blur is the system's.
+
+Not there yet: opening files from the Finder ("Open With"), a menu bar, and
+recent files in the Dock menu.
 
 ## Usage
 

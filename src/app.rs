@@ -252,6 +252,13 @@ impl App {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_no_redirection_bitmap(true);
         }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_transparent(self.config.opacity < 1.0)
+                .with_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+        }
         let window = Arc::new(event_loop.create_window(with_icon(attrs))?);
         if self.config.blur {
             if self.config.opacity < 1.0 {
@@ -389,7 +396,9 @@ impl App {
     fn set_option(&mut self, name: &str, value: &str, distro: &str) -> Result<String> {
         let opt = crate::settings::find(name).with_context(|| format!("unknown option {name}"))?;
         let value = match opt.kind {
-            crate::settings::Kind::Path => crate::settings::windows_path(distro, value),
+            crate::settings::Kind::Path if cfg!(windows) => {
+                crate::settings::windows_path(distro, value)
+            }
             _ => value.to_string(),
         };
         if opt.kind == crate::settings::Kind::Path
@@ -440,6 +449,13 @@ impl App {
                 self.refresh_preview();
             }
             "preview-font" | "preview-font-size" => self.refresh_preview(),
+            #[cfg(target_os = "macos")]
+            "option-as-alt" => {
+                use winit::platform::macos::WindowExtMacOS;
+                if let Some(window) = &self.window {
+                    window.set_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+                }
+            }
             _ => {}
         }
         if let Some(window) = &self.window {
@@ -481,14 +497,22 @@ impl App {
             width,
             scale: scale * self.zoom,
             size: match self.config.preview_font_size {
-                Some(pt) => (pt * 96.0 / 72.0 * scale * self.zoom).round(),
+                Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
                 None => renderer.text_size_px(),
             },
             family: self
                 .config
                 .preview_font
                 .clone()
-                .or_else(|| cfg!(windows).then(|| "Segoe UI".to_string())),
+                .or_else(|| {
+                    if cfg!(windows) {
+                        Some("Segoe UI".to_string())
+                    } else if cfg!(target_os = "macos") {
+                        Some("Helvetica Neue".to_string())
+                    } else {
+                        None
+                    }
+                }),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
             theme: self.preview.theme(defaults.fg, defaults.bg),
@@ -595,12 +619,15 @@ impl App {
         self.refresh_font();
     }
 
-    fn shortcut(&mut self, key: &KeyEvent) -> bool {
+    fn shortcut(&mut self, event_loop: &ActiveEventLoop, key: &KeyEvent) -> bool {
         if key.state != ElementState::Pressed {
             return false;
         }
         let m = self.mods;
-        let ctrl_only = m.ctrl && !m.alt && !m.logo;
+        if cfg!(target_os = "macos") && self.mac_shortcut(event_loop, key) {
+            return true;
+        }
+        let ctrl_only = m.primary_only();
         if ctrl_only && m.shift && key.physical_key == PhysicalKey::Code(KeyCode::KeyV) {
             self.paste_clipboard();
             return true;
@@ -630,6 +657,38 @@ impl App {
                     } else {
                         window.set_maximized(!window.is_maximized());
                     }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // Cmd shortcuts of every Mac app. Other Cmd keys go to Neovim as <D-...>.
+    fn mac_shortcut(&mut self, event_loop: &ActiveEventLoop, key: &KeyEvent) -> bool {
+        let m = self.mods;
+        let PhysicalKey::Code(code) = key.physical_key else {
+            return false;
+        };
+        let cmd = m.logo && !m.ctrl && !m.alt && !m.shift;
+        match code {
+            KeyCode::KeyV if cmd => self.paste_clipboard(),
+            KeyCode::KeyQ if cmd && !key.repeat => {
+                if self.nvim.send(NvimCommand::Quit).is_err() {
+                    event_loop.exit();
+                }
+            }
+            KeyCode::KeyN if cmd && !key.repeat => crate::distros::spawn(""),
+            KeyCode::KeyM if cmd && !key.repeat => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            KeyCode::KeyH if cmd && !key.repeat => hide_app(event_loop),
+            KeyCode::KeyF if m.logo && m.ctrl && !m.alt && !m.shift && !key.repeat => {
+                if let Some(window) = &self.window {
+                    let full = window.fullscreen().is_some();
+                    window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
                 }
             }
             _ => return false,
@@ -956,7 +1015,7 @@ impl App {
                         self.drag_bar(id);
                         return;
                     }
-                    if self.mods.ctrl
+                    if self.mods.primary()
                         && !self.over_panel()
                         && let Some((grid, link)) = self.link_under_mouse()
                     {
@@ -1039,7 +1098,7 @@ impl App {
                 self.preview_point()
                     .is_some_and(|(x, y, doc)| doc.link_at(x, y).is_some())
             } else {
-                self.mods.ctrl && self.link_under_mouse().is_some()
+                self.mods.primary() && self.link_under_mouse().is_some()
             };
         if on_link != self.pointer_on_link
             && let Some(window) = &self.window
@@ -1054,7 +1113,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.mods.ctrl && !self.mods.alt {
+        if self.mods.primary() && !self.mods.alt {
             self.zoom_accum += match delta {
                 MouseScrollDelta::LineDelta(_, y) => y as f64,
                 MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
@@ -1169,7 +1228,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::ModifiersChanged(m) => {
-                self.mods = m.state().into();
+                self.mods = Mods::new(m, self.config.option_as_alt);
                 self.update_pointer();
                 return;
             }
@@ -1196,7 +1255,7 @@ impl ApplicationHandler<UserEvent> for App {
                     log::debug!(target: "nvright::keys", "  (synthetic event, ignored)");
                     return;
                 }
-                if self.shortcut(key) {
+                if self.shortcut(event_loop, key) {
                     return;
                 }
                 if let Some(keys) = keys {
@@ -1229,9 +1288,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.set_zoom(self.zoom * (1.0 + *delta as f32));
+                return;
+            }
             WindowEvent::DroppedFile(path) => {
                 let dir = path.is_dir();
-                let split = ctrl_down(self.mods.ctrl);
+                let split = ctrl_down(self.mods.primary());
                 let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
                 // log::info!("dropped {path}");
                 self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
@@ -1453,6 +1516,15 @@ fn ctrl_down(tracked: bool) -> bool {
     tracked
 }
 
+#[cfg(target_os = "macos")]
+fn hide_app(event_loop: &ActiveEventLoop) {
+    use winit::platform::macos::ActiveEventLoopExtMacOS;
+    event_loop.hide_application();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hide_app(_event_loop: &ActiveEventLoop) {}
+
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 
 fn font_request(config: &Config, state: &EditorState, zoom: f32) -> FontRequest {
@@ -1508,4 +1580,16 @@ fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAtt
 #[cfg(not(windows))]
 fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     attrs
+}
+
+#[cfg(target_os = "macos")]
+fn mac_option_as_alt(keys: crate::input::OptionAsAlt) -> winit::platform::macos::OptionAsAlt {
+    use crate::input::OptionAsAlt as Keys;
+    use winit::platform::macos::OptionAsAlt;
+    match keys {
+        Keys::None => OptionAsAlt::None,
+        Keys::Left => OptionAsAlt::OnlyLeft,
+        Keys::Right => OptionAsAlt::OnlyRight,
+        Keys::Both => OptionAsAlt::Both,
+    }
 }

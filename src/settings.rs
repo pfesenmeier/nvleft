@@ -53,6 +53,12 @@ pub const OPTIONS: &[Opt] = &[
     opt("preview-width", Kind::Number, true, "markdown preview, 0.2-0.8"),
     opt("preview-font", Kind::Font, true, "markdown preview font"),
     opt("preview-font-size", Kind::Number, true, "points, empty = the editor's"),
+    opt(
+        "option-as-alt",
+        Kind::Choice(crate::input::OptionAsAlt::NAMES),
+        true,
+        "macOS: Option keys that are Alt, the others type characters",
+    ),
     opt("shell", Kind::Text, false, "login shell nvim starts from"),
     opt("nvim", Kind::Text, false, "nvim to run, e.g. a nightly build"),
 ];

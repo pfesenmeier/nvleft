@@ -66,7 +66,17 @@ Nothing here is a promise, and anything that makes typing slower or text worse w
 I wrote "not planned" here, and I meant it. Then I ran it on my laptop out of
 boredom and the window came up. Rough edges, no package yet.
 
+## macOS
+
+This fork builds a native `nvright.app`: Metal, Neovim from the login shell,
+Cmd shortcuts, Option as Alt. Still to do:
+
+- [ ] open files from the Finder ("Open With", dropping on the Dock icon)
+- [ ] a menu bar with the usual items
+- [ ] recent files in the Dock menu, like the taskbar jump list
+- [ ] text rasterized by Core Text
+
 ## Not planned
 
-A native macOS build. Tabs, file tree, command palette: plugins do these
+Tabs, file tree, command palette: plugins do these
 better. A minimap.

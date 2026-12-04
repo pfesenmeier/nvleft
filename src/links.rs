@@ -79,8 +79,11 @@ pub fn open_url(url: &str) {
         ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
     }
     #[cfg(not(windows))]
-    if let Err(err) = std::process::Command::new("xdg-open").arg(url).spawn() {
-        log::warn!("xdg-open {url}: {err}");
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        if let Err(err) = std::process::Command::new(opener).arg(url).spawn() {
+            log::warn!("{opener} {url}: {err}");
+        }
     }
 }
 
