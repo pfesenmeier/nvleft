@@ -1,8 +1,10 @@
 mod handler;
 pub mod launch;
+mod login_env;
 pub mod redraw;
 mod session;
 
+pub use login_env::prefetch as prefetch_login_env;
 pub use session::{LuaFeatures, run};
 
 #[derive(Debug, Clone, PartialEq)]

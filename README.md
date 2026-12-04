@@ -152,10 +152,12 @@ Differences from Windows:
   grayscale antialiasing like the rest of macOS. Font sizes use the Mac's
   72 dpi, so `h12` in `guifont` is the size Terminal shows for 12pt. The
   fallback font is Menlo.
-- Neovim starts through your login shell (`$SHELL -l`, zsh if that shell is
-  fish or nu) so Homebrew's `PATH` is there even when nvright is opened from
-  the Finder or the Dock. Set `shell` in `config.toml` to use another one.
-  Opened from the Finder, it starts in your home folder.
+- Opened from the Finder or the Dock, nvright reads your login shell's
+  environment first (`$SHELL -l -c '/usr/bin/env -0'`, which works in zsh,
+  bash, fish and nu), so Neovim gets Homebrew's `PATH` and whatever your
+  shell config sets. That runs while the window opens. Started from a
+  terminal, it just inherits the terminal's environment. Opened from the
+  Finder, it starts in your home folder.
 - GUI shortcuts use Cmd instead of Ctrl: Cmd+V pastes (text or an image),
   Cmd+Shift+M toggles the preview, Cmd+=/-/0 and pinch zoom, Cmd+click
   follows links, Cmd while dropping a file opens a split. Cmd+Q asks Neovim

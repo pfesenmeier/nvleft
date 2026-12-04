@@ -142,8 +142,7 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --wsl <path>            WSL executable (default: wsl.exe)
   --distro <name>         WSL distro (default: from the current directory)
   --cwd <path>            working directory (default: from the current directory)
-  --shell <path>          start nvim through this login shell (e.g. /bin/zsh;
-                          default on macOS: $SHELL, for Homebrew's PATH)
+  --shell <path>          start nvim through this login shell (e.g. /bin/zsh)
   --no-wsl                start nvim directly, without wsl.exe
   --config <path>         configuration file (default: see below)
   -h, --help              show this message

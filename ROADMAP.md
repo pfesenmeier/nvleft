@@ -68,13 +68,34 @@ boredom and the window came up. Rough edges, no package yet.
 
 ## macOS
 
-This fork builds a native `nvright.app`: Metal, Neovim from the login shell,
-Cmd shortcuts, Option as Alt. Still to do:
+This fork builds a native `nvright.app`: Metal, the login shell's environment
+when opened from the Finder, Cmd shortcuts, Option as Alt. Next, roughly in
+order (compared with Neovide, MacVim and VimR):
 
-- [ ] open files from the Finder ("Open With", dropping on the Dock icon)
-- [ ] a menu bar with the usual items
-- [ ] recent files in the Dock menu, like the taskbar jump list
+- [ ] **Open With, dropping on the Dock icon, `nvright://open?url=file://...&line=N`**
+  (the TextMate/MacVim URL format, for stack traces and other tools) – one
+  `application:openURLs:` method added to winit's app delegate, plus document
+  types and the URL scheme in `Info.plist`
+- [ ] **a menu bar** – app menu (Hide, Hide Others, Quit) and Window menu
+  (Minimize, Zoom, Full Screen) with the standard AppKit actions; Quit sends
+  `performClose:` so it still goes through `:confirm qa`
+- [ ] **IME** – Japanese, Chinese and Korean input with preedit drawn at the
+  cursor (Windows too, see above)
+- [ ] **light/dark mode** – winit's `ThemeChanged`, exposed as
+  `g:nvright_appearance` and a `User NvrightAppearance` event, like MacVim's
+  `OSAppearanceChanged` (Windows too)
+- [ ] **title bar in the colorscheme's colors** – transparent title bar over
+  the default background, as Neovide does
+- [ ] **`nvright` on the PATH** from the app bundle, with a `--wait` mode for
+  `$EDITOR` and git, like `mvim -f`
+- [ ] **recent files in the Dock menu** and Open Recent, through
+  `NSDocumentController`, fed by the same events as the jump list
+- [ ] **Dock badge and bounce** for errors and LSP progress (the taskbar item above)
 - [ ] text rasterized by Core Text
+- [ ] a Homebrew cask; notarization so Gatekeeper doesn't block the download
+
+Not planned on macOS: native window tabs (one process per window here),
+Touch Bar, Services, ODB editor, Quick Look, Sparkle updates.
 
 ## Not planned
 

@@ -36,6 +36,7 @@ fn main() -> Result<()> {
         .format_timestamp_millis()
         .init();
     log::info!("config: {config:?}");
+    nvim::prefetch_login_env();
 
     let fonts = std::thread::Builder::new().name("fonts".into()).spawn(|| {
         let start = std::time::Instant::now();
