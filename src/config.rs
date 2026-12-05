@@ -36,6 +36,7 @@ pub struct Config {
     pub option_as_alt: OptionAsAlt,
     pub ime: Ime,
     pub system_background: bool,
+    pub titlebar: bool,
     pub wait: bool,
     pub nvim: NvimLaunch,
     pub file: Option<std::path::PathBuf>,
@@ -133,6 +134,7 @@ impl Default for Config {
             option_as_alt: OptionAsAlt::Both,
             ime: Ime::Insert,
             system_background: false,
+            titlebar: true,
             wait: false,
             nvim: NvimLaunch::default(),
             file: None,
@@ -179,6 +181,8 @@ usage: nvright [options] [file...] [-- arguments for nvim]
                           (default: insert)
   --system-background     set 'background' to the system's light or dark mode,
                           and follow it (g:nvright_appearance is always set)
+  --no-titlebar-colors    macOS: keep the system's title bar instead of painting it
+                          in the colorscheme's background
   --wait, -f              macOS: stay in the foreground until the window closes,
                           for $EDITOR (default: return to the shell at once)
   --option-as-alt <keys>  macOS: both | left | right | none, which Option keys are Alt
@@ -284,6 +288,7 @@ impl Config {
                 "--latency" | "--no-wsl" | "--blur" | "--hidden" | "--system-background"
                 | "--wait" => self.set_flag(&arg[2..], true)?,
                 "-f" => self.wait = true,
+                "--no-titlebar-colors" => self.titlebar = false,
                 "--no-multigrid" => self.multigrid = false,
                 "--no-floating-shadow" => self.floating_shadow = false,
                 "--no-ui-img" => self.ui_img = false,
@@ -316,6 +321,7 @@ impl Config {
             "hidden" => self.hidden = on,
             "system-background" => self.system_background = on,
             "wait" => self.wait = on,
+            "titlebar-colors" => self.titlebar = on,
             _ => bail!("unknown or non-boolean option: {key}"),
         }
         Ok(())
@@ -323,7 +329,7 @@ impl Config {
 
     pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
-            "floating-shadow" | "multigrid" | "blur" | "system-background" => {
+            "floating-shadow" | "multigrid" | "blur" | "system-background" | "titlebar-colors" => {
                 let on = match value {
                     "true" | "on" | "yes" | "1" => true,
                     "false" | "off" | "no" | "0" => false,
@@ -376,6 +382,7 @@ impl Config {
             "option-as-alt" => self.option_as_alt.name().into(),
             "ime" => self.ime.name().into(),
             "system-background" => self.system_background.to_string(),
+            "titlebar-colors" => self.titlebar.to_string(),
             "shell" => opt(&self.nvim.shell),
             "nvim" => self.nvim.nvim.clone(),
             _ => return None,
@@ -414,6 +421,7 @@ impl Config {
             "option-as-alt" => self.option_as_alt = d.option_as_alt,
             "ime" => self.ime = d.ime,
             "system-background" => self.system_background = d.system_background,
+            "titlebar-colors" => self.titlebar = d.titlebar,
             "shell" => self.nvim.shell = d.nvim.shell,
             "nvim" => self.nvim.nvim = d.nvim.nvim,
             _ => {}

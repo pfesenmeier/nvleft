@@ -253,3 +253,56 @@ fn modifier_flags(mods: u8) -> NSEventModifierFlags {
     }
     flags
 }
+
+// The window's NSWindow, from winit's raw handle.
+fn ns_window(window: &winit::window::Window) -> Option<Retained<objc2_app_kit::NSWindow>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: winit's AppKit handle points to the window's NSView, alive with the window.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
+
+// Paints the title bar in `rgb`, Neovim's background, or gives it back to
+// the system with None.
+pub fn set_titlebar(window: &winit::window::Window, rgb: Option<u32>) {
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    let color = match rgb {
+        Some(rgb) => {
+            let c = |shift: u32| ((rgb >> shift) & 0xff) as f64 / 255.0;
+            unsafe { objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.0) }
+        }
+        None => unsafe { objc2_app_kit::NSColor::windowBackgroundColor() },
+    };
+    ns_window.setTitlebarAppearsTransparent(rgb.is_some());
+    ns_window.setBackgroundColor(Some(&color));
+}
+
+// Adds a file or folder to the system's recent items: the Dock menu's list.
+pub fn note_recent(path: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    unsafe {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        objc2_app_kit::NSDocumentController::sharedDocumentController(mtm)
+            .noteNewRecentDocumentURL(&url);
+    }
+}
+
+// The Dock icon's badge; empty removes it.
+pub fn set_badge(label: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let label = (!label.is_empty()).then(|| NSString::from_str(label));
+    unsafe {
+        NSApplication::sharedApplication(mtm)
+            .dockTile()
+            .setBadgeLabel(label.as_deref());
+    }
+}

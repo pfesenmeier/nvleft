@@ -66,6 +66,12 @@ pub const OPTIONS: &[Opt] = &[
         "'background' follows the system's light/dark mode",
     ),
     opt(
+        "titlebar-colors",
+        Kind::Bool,
+        true,
+        "macOS: title bar in the colorscheme's background",
+    ),
+    opt(
         "option-as-alt",
         Kind::Choice(crate::input::OptionAsAlt::NAMES),
         true,

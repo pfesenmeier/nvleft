@@ -135,6 +135,8 @@ vim.api.nvim_create_autocmd('OptionSet', {
 sync()
 "#;
 
+const DOCK: &str = include_str!("../dock.lua");
+
 async fn install_lua(nvim: nvim_rs::Neovim<Writer>, lua: LuaFeatures) {
     let id = match nvim.get_chan_info(0).await {
         Ok(info) => info
@@ -177,6 +179,11 @@ async fn install_lua(nvim: nvim_rs::Neovim<Writer>, lua: LuaFeatures) {
     }
     if let Err(err) = nvim.exec_lua(crate::kitty::LUA, vec![id.into()]).await {
         log::warn!("kitty graphics not set up in nvim: {err}");
+    }
+    if cfg!(target_os = "macos")
+        && let Err(err) = nvim.exec_lua(DOCK, vec![id.into()]).await
+    {
+        log::warn!("Dock badge not set up: {err}");
     }
     if lua.ui_img && let Err(err) = nvim.exec_lua(crate::ui_img::LUA, vec![id.into()]).await {
         log::warn!("vim.ui.img backend not installed: {err}");

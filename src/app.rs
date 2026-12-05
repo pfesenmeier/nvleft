@@ -60,6 +60,10 @@ pub enum UserEvent {
     Menu(crate::os_events::MenuAction),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Quit,
+    // Errors in all buffers, and the lowest LSP progress percentage if any.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Badge(u64, Option<u8>),
+    Attention,
 }
 
 #[derive(Debug)]
@@ -85,6 +89,10 @@ pub struct App {
     mods: Mods,
     ime_allowed: bool,
     appearance: Option<winit::window::Theme>,
+    focused: bool,
+    errors: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    titlebar: Option<Option<u32>>,
     ime_area: Option<[f32; 4]>,
     mouse: (f64, f64),
     pointer_on_link: bool,
@@ -190,6 +198,9 @@ impl App {
             mods: Mods::default(),
             ime_allowed: false,
             appearance: crate::appearance::system(),
+            focused: true,
+            errors: 0,
+            titlebar: None,
             ime_area: None,
             mouse: (0.0, 0.0),
             pointer_on_link: false,
@@ -466,6 +477,7 @@ impl App {
             }
             "preview-font" | "preview-font-size" => self.refresh_preview(),
             "ime" => self.update_ime(),
+            "titlebar-colors" => self.update_titlebar(),
             "system-background" => self.send_appearance(),
             #[cfg(target_os = "macos")]
             "option-as-alt" => {
@@ -755,6 +767,49 @@ impl App {
         );
     }
 
+    // Bounces the Dock icon (flashes the taskbar button elsewhere) once, if
+    // nvright isn't the focused app.
+    fn attention(&self) {
+        if !self.focused
+            && !self.config.hidden
+            && let Some(window) = &self.window
+        {
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn on_badge(&mut self, errors: u64, percent: Option<u8>) {
+        #[cfg(target_os = "macos")]
+        if !self.config.hidden {
+            crate::macos::set_badge(&badge_label(errors, percent));
+        }
+        if errors > self.errors {
+            self.attention();
+        }
+        self.errors = errors;
+    }
+
+    // Paints the macOS title bar in Neovim's background, when its text stays
+    // readable: a dark background in dark mode, a light one in light mode.
+    fn update_titlebar(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(window) = &self.window else { return };
+            let bg = self.state.hl.defaults().bg;
+            let dark_mode = self.appearance == Some(winit::window::Theme::Dark);
+            let wanted = (self.config.titlebar
+                && self.config.opacity >= 1.0
+                && !self.state.grids.is_empty()
+                && is_dark(bg) == dark_mode)
+                .then_some(bg);
+            if self.titlebar != Some(wanted) {
+                self.titlebar = Some(wanted);
+                crate::macos::set_titlebar(window, wanted);
+            }
+        }
+    }
+
     fn send_appearance(&mut self) {
         if let Some(theme) = self.appearance {
             let args = vec![
@@ -896,6 +951,10 @@ impl App {
         self.log_batch(&batch);
         let applied = self.state.apply(&batch);
         self.update_ime();
+        if batch.iter().any(|e| matches!(e, RedrawEvent::Bell)) {
+            self.attention();
+        }
+        self.update_titlebar();
         if !applied {
             return;
         }
@@ -1418,6 +1477,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::Focused(gained) => {
+                self.focused = *gained;
                 self.send(NvimCommand::Focus(*gained));
                 if *gained && let Some(window) = &self.window {
                     window.request_redraw();
@@ -1428,6 +1488,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.appearance != Some(*theme) {
                     self.appearance = Some(*theme);
                     self.send_appearance();
+                    self.update_titlebar();
                 }
                 return;
             }
@@ -1608,6 +1669,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Recent(event) if !self.config.hidden => {
+                #[cfg(target_os = "macos")]
+                {
+                    let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
+                        &event;
+                    crate::macos::note_recent(&e.path);
+                }
                 let recent = self.recent.get_or_insert_with(crate::jumplist::Recent::load);
                 if recent.add(event) {
                     recent.save();
@@ -1637,6 +1704,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Open(requests) => self.on_open(requests),
             UserEvent::Menu(action) => self.on_menu(action),
             UserEvent::Quit => self.quit(event_loop),
+            UserEvent::Badge(errors, percent) => self.on_badge(errors, percent),
+            UserEvent::Attention => self.attention(),
             UserEvent::VSync => {
                 if self.animating
                     && self.animation_frame_due()
@@ -1729,5 +1798,41 @@ fn mac_option_as_alt(keys: crate::input::OptionAsAlt) -> winit::platform::macos:
         Keys::Left => OptionAsAlt::OnlyLeft,
         Keys::Right => OptionAsAlt::OnlyRight,
         Keys::Both => OptionAsAlt::Both,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn badge_label(errors: u64, percent: Option<u8>) -> String {
+    match (percent, errors) {
+        (Some(p), _) => format!("{p}%"),
+        (None, 0) => String::new(),
+        (None, n) => n.to_string(),
+    }
+}
+
+// Relative luminance below the middle grey.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_dark(rgb: u32) -> bool {
+    let c = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0) < 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_shows_progress_then_errors() {
+        assert_eq!(badge_label(3, Some(40)), "40%");
+        assert_eq!(badge_label(3, None), "3");
+        assert_eq!(badge_label(0, None), "");
+    }
+
+    #[test]
+    fn dark_backgrounds() {
+        assert!(is_dark(0x1e1e2e));
+        assert!(!is_dark(0xeff1f5));
+        assert!(is_dark(0x707070));
+        assert!(!is_dark(0x909090));
     }
 }
