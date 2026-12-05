@@ -157,7 +157,7 @@ impl Renderer {
         } else {
             config.antialias
         };
-        let raster = Rasterizer::new(antialias, gpu.dual_source);
+        let raster = Rasterizer::new(antialias, gpu.dual_source, config.font_smoothing);
         let atlas = Atlas::new(&gpu.device);
         let pipeline = CellPipeline::new(
             &gpu.device,

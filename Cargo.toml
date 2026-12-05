@@ -48,5 +48,9 @@ windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite", "Win32
 objc2 = "0.5.2"
 objc2-foundation = { version = "0.2.2", features = ["NSArray", "NSData", "NSString", "NSURL", "NSUserDefaults"] }
 objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSColor", "NSDockTile", "NSDocumentController", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
+# Text rasterized by Core Text, with the system's font smoothing.
+core-foundation = "0.9"
+core-graphics = "0.23"
+core-text = "20.1"
 # Images copied from Preview or Safari are often TIFF only.
 image = { version = "0.25.10", default-features = false, features = ["tiff"] }

@@ -66,6 +66,12 @@ pub const OPTIONS: &[Opt] = &[
         "'background' follows the system's light/dark mode",
     ),
     opt(
+        "font-smoothing",
+        Kind::Bool,
+        false,
+        "macOS: the system's heavier text strokes (Core Text)",
+    ),
+    opt(
         "titlebar-colors",
         Kind::Bool,
         true,

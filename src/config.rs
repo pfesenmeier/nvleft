@@ -37,6 +37,7 @@ pub struct Config {
     pub ime: Ime,
     pub system_background: bool,
     pub titlebar: bool,
+    pub font_smoothing: bool,
     pub wait: bool,
     pub nvim: NvimLaunch,
     pub file: Option<std::path::PathBuf>,
@@ -135,6 +136,7 @@ impl Default for Config {
             ime: Ime::Insert,
             system_background: false,
             titlebar: true,
+            font_smoothing: true,
             wait: false,
             nvim: NvimLaunch::default(),
             file: None,
@@ -181,6 +183,7 @@ usage: nvright [options] [file...] [-- arguments for nvim]
                           (default: insert)
   --system-background     set 'background' to the system's light or dark mode,
                           and follow it (g:nvright_appearance is always set)
+  --no-font-smoothing     macOS: thinner text, without the system's font smoothing
   --no-titlebar-colors    macOS: keep the system's title bar instead of painting it
                           in the colorscheme's background
   --wait, -f              macOS: stay in the foreground until the window closes,
@@ -289,6 +292,7 @@ impl Config {
                 | "--wait" => self.set_flag(&arg[2..], true)?,
                 "-f" => self.wait = true,
                 "--no-titlebar-colors" => self.titlebar = false,
+                "--no-font-smoothing" => self.font_smoothing = false,
                 "--no-multigrid" => self.multigrid = false,
                 "--no-floating-shadow" => self.floating_shadow = false,
                 "--no-ui-img" => self.ui_img = false,
@@ -322,6 +326,7 @@ impl Config {
             "system-background" => self.system_background = on,
             "wait" => self.wait = on,
             "titlebar-colors" => self.titlebar = on,
+            "font-smoothing" => self.font_smoothing = on,
             _ => bail!("unknown or non-boolean option: {key}"),
         }
         Ok(())
@@ -329,7 +334,7 @@ impl Config {
 
     pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
-            "floating-shadow" | "multigrid" | "blur" | "system-background" | "titlebar-colors" => {
+            "floating-shadow" | "multigrid" | "blur" | "system-background" | "titlebar-colors" | "font-smoothing" => {
                 let on = match value {
                     "true" | "on" | "yes" | "1" => true,
                     "false" | "off" | "no" | "0" => false,
@@ -383,6 +388,7 @@ impl Config {
             "ime" => self.ime.name().into(),
             "system-background" => self.system_background.to_string(),
             "titlebar-colors" => self.titlebar.to_string(),
+            "font-smoothing" => self.font_smoothing.to_string(),
             "shell" => opt(&self.nvim.shell),
             "nvim" => self.nvim.nvim.clone(),
             _ => return None,
@@ -422,6 +428,7 @@ impl Config {
             "ime" => self.ime = d.ime,
             "system-background" => self.system_background = d.system_background,
             "titlebar-colors" => self.titlebar = d.titlebar,
+            "font-smoothing" => self.font_smoothing = d.font_smoothing,
             "shell" => self.nvim.shell = d.nvim.shell,
             "nvim" => self.nvim.nvim = d.nvim.nvim,
             _ => {}
