@@ -146,12 +146,33 @@ scripts/build-mac.sh             # target/release/nvright.app
 scripts/build-mac.sh --install   # also copies it to ~/Applications
 ```
 
+Or, once a release is published, from the cask in this repository:
+
+```sh
+brew tap pfesenmeier/nvleft https://github.com/pfesenmeier/nvleft
+brew install --cask nvright      # nvright.app and the nvright command
+```
+
+Tagging `v*` runs `.github/workflows/release-macos.yml`, which builds both
+architectures and attaches them to the release. With the Developer ID secrets
+listed at its top, it also signs and notarizes the app; without them the app
+is ad-hoc signed and the cask clears the quarantine flag.
+
 Differences from Windows:
 
-- Text goes through the cross-platform rasterizer (swash) on Metal, with
-  grayscale antialiasing like the rest of macOS. Font sizes use the Mac's
-  72 dpi, so `h12` in `guifont` is the size Terminal shows for 12pt. The
-  fallback font is Menlo.
+- Text is rasterized by Core Text, so it looks as in other Mac apps, drawn
+  on Metal. `font-smoothing = false` (`--no-font-smoothing`) gives the
+  thinner strokes of smoothing turned off in System Settings. Color emoji,
+  synthetic bold and italic, and variable fonts at another weight go through
+  swash. Font sizes use the Mac's 72 dpi, so `h12` in `guifont` is the size
+  Terminal shows for 12pt. The fallback font is Menlo.
+- The title bar takes the colorscheme's background when it is light in light
+  mode or dark in dark mode (`titlebar-colors = false` to keep the system's).
+- Files you open show in the Dock menu and in File > Open Recent.
+- The Dock icon shows the number of errors in diagnostics, or the progress of
+  an LSP job, and bounces once when a terminal job ends while nvright is in
+  the background. Call `_G.nvright_attention()` from your config to bounce it
+  yourself, e.g. when a long build finishes.
 - Opened from the Finder or the Dock, nvright reads your login shell's
   environment first (`$SHELL -l -c '/usr/bin/env -0'`, which works in zsh,
   bash, fish and nu), so Neovim gets Homebrew's `PATH` and whatever your
@@ -186,8 +207,6 @@ Differences from Windows:
   `option-as-alt = "left"` the right Option key types characters like é again
   (`right` and `none` work too).
 - `opacity` and `blur` work, the blur is the system's.
-
-Not there yet: recent files in the Dock menu, text rendered by Core Text.
 
 ### Input methods and light/dark mode
 
@@ -241,6 +260,10 @@ Started from a WSL terminal, Neovim opens in the current folder of that distro.
 | `--preview-width <0.2-0.8>` | 0.45 | share of the window taken by the markdown preview |
 | `--preview-font <family>` | Segoe UI | font of the markdown preview |
 | `--preview-font-size <pt>` | the editor font size | text size of the markdown preview |
+| `--wait`, `-f` | | macOS: stay until the window closes (`$EDITOR`) |
+| `--system-background` | | set `'background'` from the system's light/dark mode |
+| `--no-titlebar-colors` | | macOS: keep the system's title bar colors |
+| `--no-font-smoothing` | | macOS: thinner text, without font smoothing |
 | `--no-floating-shadow` | | no shadows under floating windows |
 | `--no-ui-img` | | leave `vim.ui.img` to Neovim (0.13+) |
 | `--no-multicursor` | | draw Neovim 0.13 multicursors as plain highlights, not as cursors |

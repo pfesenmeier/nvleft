@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds nvright.app on macOS. With --install, copies it to ~/Applications and
+# Builds nvright.app on macOS. NVRIGHT_SIGN=<identity> signs it with a Developer ID. With --install, copies it to ~/Applications and
 # puts an `nvright` command in ~/.local/bin (or $NVRIGHT_BIN).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -83,8 +83,13 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc signature, required to run on Apple silicon.
-codesign --force --deep --sign - "$app"
+# With NVRIGHT_SIGN set to a Developer ID, a signature fit for notarization
+# (hardened runtime, timestamp). Otherwise ad-hoc, required on Apple silicon.
+if [[ -n ${NVRIGHT_SIGN:-} ]]; then
+    codesign --force --options runtime --timestamp --sign "$NVRIGHT_SIGN" "$app"
+else
+    codesign --force --deep --sign - "$app"
+fi
 plutil -lint "$app/Contents/Info.plist" >&2
 
 if $install; then

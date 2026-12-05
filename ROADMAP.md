@@ -82,15 +82,16 @@ order (compared with Neovide, MacVim and VimR):
 - [x] **light/dark mode** – `g:nvright_appearance` and a `User NvrightAppearance`
   event, like MacVim's `OSAppearanceChanged`; `system-background` sets
   `'background'` (Windows too)
-- [ ] **title bar in the colorscheme's colors** – transparent title bar over
-  the default background, as Neovide does
+- [x] **title bar in the colorscheme's colors** – the title bar takes the
+  default background when it matches the system's light or dark mode
 - [x] **`nvright` on the PATH** from the app bundle, with a `--wait` mode for
   `$EDITOR` and git, like `mvim -f`
-- [ ] **recent files in the Dock menu** and Open Recent, through
+- [x] **recent files in the Dock menu** and Open Recent, through
   `NSDocumentController`, fed by the same events as the jump list
-- [ ] **Dock badge and bounce** for errors and LSP progress (the taskbar item above)
-- [ ] text rasterized by Core Text
-- [ ] a Homebrew cask; notarization so Gatekeeper doesn't block the download
+- [x] **Dock badge and bounce** for errors and LSP progress, and when a terminal job ends
+- [x] text rasterized by Core Text (`font-smoothing`)
+- [x] a Homebrew cask; notarization so Gatekeeper doesn't block the download
+  (runs once the Developer ID secrets are set, see the release workflow)
 
 Not planned on macOS: native window tabs (one process per window here),
 Touch Bar, Services, ODB editor, Quick Look, Sparkle updates.
