@@ -11,6 +11,17 @@ const FALLBACK_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas"];
 #[cfg(target_os = "macos")]
 const FALLBACK_FAMILIES: &[&str] = &["Menlo", "Monaco"];
 
+// The name a font installed with macOS goes by on disk, when it differs from
+// the one people ask for. SF Mono, first in Neovim's default guifont on macOS,
+// is a system font whose family is the hidden ".SF NS Mono".
+fn system_alias(name: &str) -> Option<&'static str> {
+    if cfg!(target_os = "macos") && name.eq_ignore_ascii_case("SF Mono") {
+        Some(".SF NS Mono")
+    } else {
+        None
+    }
+}
+
 // Logical pixels per point. Windows lays out text at 96 dpi, macOS at 72,
 // so 12pt matches what other apps on the same system show.
 pub const PX_PER_PT: f32 = if cfg!(target_os = "macos") { 1.0 } else { 96.0 / 72.0 };
@@ -180,12 +191,16 @@ impl Fonts {
             .map(String::as_str)
             .chain(FALLBACK_FAMILIES.iter().copied());
         for name in wanted {
-            let found = db.faces().find_map(|face| {
-                face.families
-                    .iter()
-                    .find(|(fam, _)| fam.eq_ignore_ascii_case(name))
-                    .map(|(fam, _)| fam.clone())
-            });
+            let found = std::iter::once(name)
+                .chain(system_alias(name))
+                .find_map(|name| {
+                    db.faces().find_map(|face| {
+                        face.families
+                            .iter()
+                            .find(|(fam, _)| fam.eq_ignore_ascii_case(name))
+                            .map(|(fam, _)| fam.clone())
+                    })
+                });
             match found {
                 Some(fam) => return Some(fam),
                 None if requested.iter().any(|r| r == name) => {
@@ -327,5 +342,16 @@ mod tests {
         assert_eq!(g.families, ["JetBrains Mono", "Consolas"]);
         assert_eq!((g.size, g.weight), (None, Some(500)));
         assert_eq!(FontRequest::parse_guifont(""), GuiFont::default());
+    }
+
+    #[test]
+    fn sf_mono_maps_to_the_system_font_on_macos() {
+        let alias = system_alias("sf mono");
+        if cfg!(target_os = "macos") {
+            assert_eq!(alias, Some(".SF NS Mono"));
+        } else {
+            assert_eq!(alias, None);
+        }
+        assert_eq!(system_alias("Menlo"), None);
     }
 }
