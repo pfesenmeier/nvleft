@@ -11,6 +11,9 @@ mod kitty;
 mod latency;
 mod links;
 mod nvim;
+mod os_events;
+#[cfg(target_os = "macos")]
+mod macos;
 mod preview;
 mod renderer;
 mod scrollbar;
@@ -60,6 +63,8 @@ fn main() -> Result<()> {
     let event_loop = builder.build()?;
     #[cfg(windows)]
     snapshot::set_proxy(event_loop.create_proxy());
+    #[cfg(target_os = "macos")]
+    macos::install(event_loop.create_proxy());
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -43,17 +43,56 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Text</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.text</string>
+                <string>public.plain-text</string>
+                <string>public.source-code</string>
+                <string>public.script</string>
+                <string>public.shell-script</string>
+                <string>public.json</string>
+                <string>public.xml</string>
+                <string>public.yaml</string>
+                <string>net.daringfireball.markdown</string>
+                <string>public.data</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Folder</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.folder</string></array>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>io.github.nvright.open</string>
+            <key>CFBundleURLSchemes</key><array><string>nvright</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
 
 # Ad-hoc signature, required to run on Apple silicon.
 codesign --force --deep --sign - "$app"
+plutil -lint "$app/Contents/Info.plist" >&2
 
 if $install; then
     mkdir -p ~/Applications
     rm -rf ~/Applications/nvright.app
     cp -R "$app" ~/Applications/
+    # Register the document types and the nvright:// scheme with Launch Services.
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+        -f ~/Applications/nvright.app
     echo "installed ~/Applications/nvright.app" >&2
 else
     echo "built $app" >&2

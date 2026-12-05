@@ -54,6 +54,12 @@ pub enum UserEvent {
     Wallpaper(Result<image::RgbaImage, String>),
     Spawn(String),
     Settings(SettingsRequest, tokio::sync::oneshot::Sender<rmpv::Value>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Open(Vec<crate::os_events::OpenRequest>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Menu(crate::os_events::MenuAction),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Quit,
 }
 
 #[derive(Debug)]
@@ -260,6 +266,10 @@ impl App {
                 .with_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
         }
         let window = Arc::new(event_loop.create_window(with_icon(attrs))?);
+        #[cfg(target_os = "macos")]
+        if !self.config.hidden {
+            crate::macos::set_menu();
+        }
         if self.config.blur {
             if self.config.opacity < 1.0 {
                 crate::window_state::set_blur(&window, true);
@@ -619,14 +629,11 @@ impl App {
         self.refresh_font();
     }
 
-    fn shortcut(&mut self, event_loop: &ActiveEventLoop, key: &KeyEvent) -> bool {
+    fn shortcut(&mut self, key: &KeyEvent) -> bool {
         if key.state != ElementState::Pressed {
             return false;
         }
         let m = self.mods;
-        if cfg!(target_os = "macos") && self.mac_shortcut(event_loop, key) {
-            return true;
-        }
         let ctrl_only = m.primary_only();
         if ctrl_only && m.shift && key.physical_key == PhysicalKey::Code(KeyCode::KeyV) {
             self.paste_clipboard();
@@ -664,36 +671,59 @@ impl App {
         true
     }
 
-    // Cmd shortcuts of every Mac app. Other Cmd keys go to Neovim as <D-...>.
-    fn mac_shortcut(&mut self, event_loop: &ActiveEventLoop, key: &KeyEvent) -> bool {
-        let m = self.mods;
-        let PhysicalKey::Code(code) = key.physical_key else {
-            return false;
-        };
-        let cmd = m.logo && !m.ctrl && !m.alt && !m.shift;
-        match code {
-            KeyCode::KeyV if cmd => self.paste_clipboard(),
-            KeyCode::KeyQ if cmd && !key.repeat => {
-                if self.nvim.send(NvimCommand::Quit).is_err() {
-                    event_loop.exit();
-                }
-            }
-            KeyCode::KeyN if cmd && !key.repeat => crate::distros::spawn(""),
-            KeyCode::KeyM if cmd && !key.repeat => {
-                if let Some(window) = &self.window {
-                    window.set_minimized(true);
-                }
-            }
-            KeyCode::KeyH if cmd && !key.repeat => hide_app(event_loop),
-            KeyCode::KeyF if m.logo && m.ctrl && !m.alt && !m.shift && !key.repeat => {
-                if let Some(window) = &self.window {
-                    let full = window.fullscreen().is_some();
-                    window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
-                }
-            }
-            _ => return false,
+    fn open_path(&mut self, path: &std::path::Path, split: bool) {
+        let dir = path.is_dir();
+        let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
+        self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.nvim.send(NvimCommand::Quit).is_err() {
+            event_loop.exit();
         }
-        true
+    }
+
+    // Files and links from the Finder, the Dock or `open`.
+    fn on_open(&mut self, requests: Vec<crate::os_events::OpenRequest>) {
+        for request in requests {
+            match request.line {
+                None => self.open_path(std::path::Path::new(&request.path), false),
+                Some(line) => self.send(NvimCommand::Lua(
+                    crate::links::OPEN.into(),
+                    vec![
+                        0.into(),
+                        request.path.into(),
+                        line.into(),
+                        request.column.map_or(rmpv::Value::Nil, Into::into),
+                    ],
+                )),
+            }
+        }
+        if let Some(window) = &self.window {
+            window.focus_window();
+        }
+    }
+
+    fn on_menu(&mut self, action: crate::os_events::MenuAction) {
+        use crate::os_events::MenuAction;
+        match action {
+            MenuAction::NewWindow => crate::distros::spawn(""),
+            MenuAction::Settings => self.send(NvimCommand::Lua(
+                "if _G.nvright_settings then _G.nvright_settings() end".into(),
+                vec![],
+            )),
+            MenuAction::Preview => {
+                self.send(NvimCommand::Lua(crate::preview::TOGGLE.to_string(), vec![]))
+            }
+            MenuAction::ZoomIn => self.set_zoom(self.zoom * ZOOM_STEP),
+            MenuAction::ZoomOut => self.set_zoom(self.zoom / ZOOM_STEP),
+            MenuAction::ZoomReset => self.set_zoom(1.0),
+            MenuAction::Paste => self.paste_clipboard(),
+            MenuAction::Keys(keys) => {
+                self.key_sent = Some(Instant::now());
+                self.send(NvimCommand::Input(keys.to_string()));
+            }
+        }
     }
 
     fn animation_frame_due(&self) -> bool {
@@ -1255,7 +1285,7 @@ impl ApplicationHandler<UserEvent> for App {
                     log::debug!(target: "nvright::keys", "  (synthetic event, ignored)");
                     return;
                 }
-                if self.shortcut(event_loop, key) {
+                if self.shortcut(key) {
                     return;
                 }
                 if let Some(keys) = keys {
@@ -1293,16 +1323,11 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::DroppedFile(path) => {
-                let dir = path.is_dir();
                 let split = ctrl_down(self.mods.primary());
-                let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
-                // log::info!("dropped {path}");
-                self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
+                self.open_path(path, split);
             }
             WindowEvent::CloseRequested => {
-                if self.nvim.send(NvimCommand::Quit).is_err() {
-                    event_loop.exit();
-                }
+                self.quit(event_loop);
                 return;
             }
             _ => {}
@@ -1491,6 +1516,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.wheel_lines = (hor, ver);
             }
             UserEvent::PreviewMsg(msg) => self.on_preview_msg(msg),
+            UserEvent::Open(requests) => self.on_open(requests),
+            UserEvent::Menu(action) => self.on_menu(action),
+            UserEvent::Quit => self.quit(event_loop),
             UserEvent::VSync => {
                 if self.animating
                     && self.animation_frame_due()
@@ -1516,14 +1544,6 @@ fn ctrl_down(tracked: bool) -> bool {
     tracked
 }
 
-#[cfg(target_os = "macos")]
-fn hide_app(event_loop: &ActiveEventLoop) {
-    use winit::platform::macos::ActiveEventLoopExtMacOS;
-    event_loop.hide_application();
-}
-
-#[cfg(not(target_os = "macos"))]
-fn hide_app(_event_loop: &ActiveEventLoop) {}
 
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 

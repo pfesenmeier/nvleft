@@ -158,22 +158,31 @@ Differences from Windows:
   shell config sets. That runs while the window opens. Started from a
   terminal, it just inherits the terminal's environment. Opened from the
   Finder, it starts in your home folder.
-- GUI shortcuts use Cmd instead of Ctrl: Cmd+V pastes (text or an image),
-  Cmd+Shift+M toggles the preview, Cmd+=/-/0 and pinch zoom, Cmd+click
-  follows links, Cmd while dropping a file opens a split. Cmd+Q asks Neovim
-  (`:confirm qa`), Cmd+N opens a new window, Cmd+M minimizes, Cmd+H hides,
-  Cmd+Ctrl+F is full screen.
-- Cmd+C/X in visual mode copy and cut to the system clipboard, Cmd+A selects
-  all, Cmd+S saves, Cmd+Z and Cmd+Shift+Z undo and redo. These are ordinary
-  mappings made before your config loads, so you can remap them. Every other
-  Cmd key reaches Neovim as `<D-...>`.
+- A menu bar with the usual items: Settings (Cmd+,, the `:Nvright` picker),
+  Hide, Quit, New Window (Cmd+N), Save, Undo/Redo, Cut/Copy/Paste, Select All,
+  Markdown Preview (Cmd+Shift+M), zoom (Cmd+=/-/0, or pinch), Minimize, Full
+  Screen (Cmd+Ctrl+F). Quit, from the menu, the Dock or logout, asks Neovim
+  with `:confirm qa` instead of closing on unsaved buffers.
+- Paste (Cmd+V) is the GUI's, for text or an image. Save, Undo, Redo, Cut,
+  Copy and Select All send `<D-s>`, `<D-z>`, `<D-Z>`, `<D-x>`, `<D-c>` and
+  `<D-a>` to Neovim, mapped by default to `:update`, undo, redo, `"+d`,
+  `"+y` and `ggVG`. These mappings are made before your config loads, so you
+  can remap them. Every other Cmd key reaches Neovim as `<D-...>`. Cmd+click
+  follows links, Cmd while dropping a file opens a split.
+- Files opened from the Finder (Open With, or double-click once nvright is
+  the default app for a type) or dropped on the Dock icon open in nvright; a
+  folder becomes the working directory. `scripts/build-mac.sh --install`
+  registers the types, at a low rank so no other app's defaults change.
+- `nvright://open?url=file:///path/to/file&line=12&column=3` opens a file at
+  a line, the URL format of TextMate and MacVim (the file URL's own escapes
+  are escaped again, `%2520` for a space). Tools that link to an editor, like
+  error pages or stack traces, can use it. `url` can also be a plain path.
 - Both Option keys are Alt, so `<A-j>` mappings work. With
   `option-as-alt = "left"` the right Option key types characters like é again
   (`right` and `none` work too).
 - `opacity` and `blur` work, the blur is the system's.
 
-Not there yet: opening files from the Finder ("Open With"), a menu bar, and
-recent files in the Dock menu.
+Not there yet: IME, recent files in the Dock menu, `nvright` on the `PATH`.
 
 ## Usage
 

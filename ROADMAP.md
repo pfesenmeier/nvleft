@@ -72,13 +72,10 @@ This fork builds a native `nvright.app`: Metal, the login shell's environment
 when opened from the Finder, Cmd shortcuts, Option as Alt. Next, roughly in
 order (compared with Neovide, MacVim and VimR):
 
-- [ ] **Open With, dropping on the Dock icon, `nvright://open?url=file://...&line=N`**
-  (the TextMate/MacVim URL format, for stack traces and other tools) – one
-  `application:openURLs:` method added to winit's app delegate, plus document
-  types and the URL scheme in `Info.plist`
-- [ ] **a menu bar** – app menu (Hide, Hide Others, Quit) and Window menu
-  (Minimize, Zoom, Full Screen) with the standard AppKit actions; Quit sends
-  `performClose:` so it still goes through `:confirm qa`
+- [x] **Open With, dropping on the Dock icon, `nvright://open?url=file://...&line=N`**
+  (the TextMate/MacVim URL format, for stack traces and other tools)
+- [x] **a menu bar** – app, File, Edit, View and Window menus; Quit from the
+  menu, the Dock or logout goes through `:confirm qa`
 - [ ] **IME** – Japanese, Chinese and Korean input with preedit drawn at the
   cursor (Windows too, see above)
 - [ ] **light/dark mode** – winit's `ThemeChanged`, exposed as

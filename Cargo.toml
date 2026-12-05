@@ -44,7 +44,7 @@ windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite", "Win32
 [target."cfg(target_os = \"macos\")".dependencies]
 # Same versions winit uses, so nothing new is compiled for these.
 objc2 = "0.5.2"
-objc2-foundation = { version = "0.2.2", features = ["NSData", "NSString"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.2.2", features = ["NSArray", "NSData", "NSString", "NSURL", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder"] }
 # Images copied from Preview or Safari are often TIFF only.
 image = { version = "0.25.10", default-features = false, features = ["tiff"] }
