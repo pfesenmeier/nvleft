@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -54,6 +54,16 @@ pub enum UserEvent {
     Wallpaper(Result<image::RgbaImage, String>),
     Spawn(String),
     Settings(SettingsRequest, tokio::sync::oneshot::Sender<rmpv::Value>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Open(Vec<crate::os_events::OpenRequest>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Menu(crate::os_events::MenuAction),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Quit,
+    // Errors in all buffers, and the lowest LSP progress percentage if any.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Badge(u64, Option<u8>),
+    Attention,
 }
 
 #[derive(Debug)]
@@ -77,6 +87,13 @@ pub struct App {
     nvim: UnboundedSender<NvimCommand>,
     requested_grid: Option<(u64, u64)>,
     mods: Mods,
+    ime_allowed: bool,
+    appearance: Option<winit::window::Theme>,
+    focused: bool,
+    errors: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    titlebar: Option<Option<u32>>,
+    ime_area: Option<[f32; 4]>,
     mouse: (f64, f64),
     pointer_on_link: bool,
     link_click: bool,
@@ -179,6 +196,12 @@ impl App {
             nvim,
             requested_grid: None,
             mods: Mods::default(),
+            ime_allowed: false,
+            appearance: crate::appearance::system(),
+            focused: true,
+            errors: 0,
+            titlebar: None,
+            ime_area: None,
             mouse: (0.0, 0.0),
             pointer_on_link: false,
             link_click: false,
@@ -252,7 +275,18 @@ impl App {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_no_redirection_bitmap(true);
         }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_transparent(self.config.opacity < 1.0)
+                .with_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+        }
         let window = Arc::new(event_loop.create_window(with_icon(attrs))?);
+        #[cfg(target_os = "macos")]
+        if !self.config.hidden {
+            crate::macos::set_menu();
+        }
         if self.config.blur {
             if self.config.opacity < 1.0 {
                 crate::window_state::set_blur(&window, true);
@@ -389,7 +423,9 @@ impl App {
     fn set_option(&mut self, name: &str, value: &str, distro: &str) -> Result<String> {
         let opt = crate::settings::find(name).with_context(|| format!("unknown option {name}"))?;
         let value = match opt.kind {
-            crate::settings::Kind::Path => crate::settings::windows_path(distro, value),
+            crate::settings::Kind::Path if cfg!(windows) => {
+                crate::settings::windows_path(distro, value)
+            }
             _ => value.to_string(),
         };
         if opt.kind == crate::settings::Kind::Path
@@ -440,6 +476,16 @@ impl App {
                 self.refresh_preview();
             }
             "preview-font" | "preview-font-size" => self.refresh_preview(),
+            "ime" => self.update_ime(),
+            "titlebar-colors" => self.update_titlebar(),
+            "system-background" => self.send_appearance(),
+            #[cfg(target_os = "macos")]
+            "option-as-alt" => {
+                use winit::platform::macos::WindowExtMacOS;
+                if let Some(window) = &self.window {
+                    window.set_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+                }
+            }
             _ => {}
         }
         if let Some(window) = &self.window {
@@ -481,14 +527,22 @@ impl App {
             width,
             scale: scale * self.zoom,
             size: match self.config.preview_font_size {
-                Some(pt) => (pt * 96.0 / 72.0 * scale * self.zoom).round(),
+                Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
                 None => renderer.text_size_px(),
             },
             family: self
                 .config
                 .preview_font
                 .clone()
-                .or_else(|| cfg!(windows).then(|| "Segoe UI".to_string())),
+                .or_else(|| {
+                    if cfg!(windows) {
+                        Some("Segoe UI".to_string())
+                    } else if cfg!(target_os = "macos") {
+                        Some("Helvetica Neue".to_string())
+                    } else {
+                        None
+                    }
+                }),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
             theme: self.preview.theme(defaults.fg, defaults.bg),
@@ -600,7 +654,7 @@ impl App {
             return false;
         }
         let m = self.mods;
-        let ctrl_only = m.ctrl && !m.alt && !m.logo;
+        let ctrl_only = m.primary_only();
         if ctrl_only && m.shift && key.physical_key == PhysicalKey::Code(KeyCode::KeyV) {
             self.paste_clipboard();
             return true;
@@ -635,6 +689,196 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    // Lets the input method compose where Neovim takes text, per the `ime` setting.
+    fn update_ime(&mut self) {
+        let wanted = match self.config.ime {
+            crate::config::Ime::Always => true,
+            crate::config::Ime::Never => false,
+            crate::config::Ime::Insert => self.state.takes_text(),
+        };
+        if wanted == self.ime_allowed {
+            return;
+        }
+        self.ime_allowed = wanted;
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(wanted);
+            self.ime_area = None;
+        }
+        if !wanted && self.state.preedit.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    fn on_ime(&mut self, ime: Ime) {
+        match ime {
+            Ime::Preedit(text, caret) => {
+                let preedit = (!text.is_empty()).then(|| crate::editor::Preedit {
+                    caret: caret.map(|(start, _)| start),
+                    text,
+                });
+                if preedit != self.state.preedit {
+                    self.state.preedit = preedit;
+                    self.request_redraw();
+                }
+            }
+            Ime::Commit(text) => {
+                self.state.preedit = None;
+                if !text.is_empty() {
+                    let keys = input::escape_text(&text);
+                    if let Some(latency) = &mut self.latency {
+                        latency.input("ime", &keys);
+                    }
+                    self.hide_pointer();
+                    self.key_sent = Some(Instant::now());
+                    self.send(NvimCommand::Input(keys));
+                }
+                self.request_redraw();
+            }
+            Ime::Enabled => {}
+            Ime::Disabled => {
+                if self.state.preedit.take().is_some() {
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    // Puts the input method's candidate window under the cursor.
+    fn place_ime(&mut self) {
+        if !self.ime_allowed {
+            return;
+        }
+        let (Some(window), Some(renderer)) = (&self.window, &self.renderer) else {
+            return;
+        };
+        let Some(cell) = renderer.cursor_cell() else {
+            return;
+        };
+        if self.ime_area == Some(cell) {
+            return;
+        }
+        self.ime_area = Some(cell);
+        let [x, y, w, h] = cell;
+        window.set_ime_cursor_area(
+            PhysicalPosition::new(x as f64, y as f64),
+            PhysicalSize::new(w as f64, h as f64),
+        );
+    }
+
+    // Bounces the Dock icon (flashes the taskbar button elsewhere) once, if
+    // nvright isn't the focused app.
+    fn attention(&self) {
+        if !self.focused
+            && !self.config.hidden
+            && let Some(window) = &self.window
+        {
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn on_badge(&mut self, errors: u64, percent: Option<u8>) {
+        #[cfg(target_os = "macos")]
+        if !self.config.hidden {
+            crate::macos::set_badge(&badge_label(errors, percent));
+        }
+        if errors > self.errors {
+            self.attention();
+        }
+        self.errors = errors;
+    }
+
+    // Paints the macOS title bar in Neovim's background, when its text stays
+    // readable: a dark background in dark mode, a light one in light mode.
+    fn update_titlebar(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(window) = &self.window else { return };
+            let bg = self.state.hl.defaults().bg;
+            let dark_mode = self.appearance == Some(winit::window::Theme::Dark);
+            let wanted = (self.config.titlebar
+                && self.config.opacity >= 1.0
+                && !self.state.grids.is_empty()
+                && is_dark(bg) == dark_mode)
+                .then_some(bg);
+            if self.titlebar != Some(wanted) {
+                self.titlebar = Some(wanted);
+                crate::macos::set_titlebar(window, wanted);
+            }
+        }
+    }
+
+    fn send_appearance(&mut self) {
+        if let Some(theme) = self.appearance {
+            let args = vec![
+                crate::appearance::name(theme).into(),
+                self.config.system_background.into(),
+            ];
+            self.send(NvimCommand::Lua(crate::appearance::CHANGED.into(), args));
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn open_path(&mut self, path: &std::path::Path, split: bool) {
+        let dir = path.is_dir();
+        let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
+        self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.nvim.send(NvimCommand::Quit).is_err() {
+            event_loop.exit();
+        }
+    }
+
+    // Files and links from the Finder, the Dock or `open`.
+    fn on_open(&mut self, requests: Vec<crate::os_events::OpenRequest>) {
+        for request in requests {
+            match request.line {
+                None => self.open_path(std::path::Path::new(&request.path), false),
+                Some(line) => self.send(NvimCommand::Lua(
+                    crate::links::OPEN.into(),
+                    vec![
+                        0.into(),
+                        request.path.into(),
+                        line.into(),
+                        request.column.map_or(rmpv::Value::Nil, Into::into),
+                    ],
+                )),
+            }
+        }
+        if let Some(window) = &self.window {
+            window.focus_window();
+        }
+    }
+
+    fn on_menu(&mut self, action: crate::os_events::MenuAction) {
+        use crate::os_events::MenuAction;
+        match action {
+            MenuAction::NewWindow => crate::distros::spawn(""),
+            MenuAction::Settings => self.send(NvimCommand::Lua(
+                "if _G.nvright_settings then _G.nvright_settings() end".into(),
+                vec![],
+            )),
+            MenuAction::Preview => {
+                self.send(NvimCommand::Lua(crate::preview::TOGGLE.to_string(), vec![]))
+            }
+            MenuAction::ZoomIn => self.set_zoom(self.zoom * ZOOM_STEP),
+            MenuAction::ZoomOut => self.set_zoom(self.zoom / ZOOM_STEP),
+            MenuAction::ZoomReset => self.set_zoom(1.0),
+            MenuAction::Paste => self.paste_clipboard(),
+            MenuAction::Keys(keys) => {
+                self.key_sent = Some(Instant::now());
+                self.send(NvimCommand::Input(keys.to_string()));
+            }
+        }
     }
 
     fn animation_frame_due(&self) -> bool {
@@ -705,7 +949,13 @@ impl App {
     fn on_redraw(&mut self, batch: Vec<RedrawEvent>) {
         self.key_sent = None;
         self.log_batch(&batch);
-        if !self.state.apply(&batch) {
+        let applied = self.state.apply(&batch);
+        self.update_ime();
+        if batch.iter().any(|e| matches!(e, RedrawEvent::Bell)) {
+            self.attention();
+        }
+        self.update_titlebar();
+        if !applied {
             return;
         }
         if log::log_enabled!(log::Level::Debug) {
@@ -956,7 +1206,7 @@ impl App {
                         self.drag_bar(id);
                         return;
                     }
-                    if self.mods.ctrl
+                    if self.mods.primary()
                         && !self.over_panel()
                         && let Some((grid, link)) = self.link_under_mouse()
                     {
@@ -1039,7 +1289,7 @@ impl App {
                 self.preview_point()
                     .is_some_and(|(x, y, doc)| doc.link_at(x, y).is_some())
             } else {
-                self.mods.ctrl && self.link_under_mouse().is_some()
+                self.mods.primary() && self.link_under_mouse().is_some()
             };
         if on_link != self.pointer_on_link
             && let Some(window) = &self.window
@@ -1054,7 +1304,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.mods.ctrl && !self.mods.alt {
+        if self.mods.primary() && !self.mods.alt {
             self.zoom_accum += match delta {
                 MouseScrollDelta::LineDelta(_, y) => y as f64,
                 MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
@@ -1169,7 +1419,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::ModifiersChanged(m) => {
-                self.mods = m.state().into();
+                self.mods = Mods::new(m, self.config.option_as_alt);
                 self.update_pointer();
                 return;
             }
@@ -1194,6 +1444,10 @@ impl ApplicationHandler<UserEvent> for App {
                 );
                 if *is_synthetic {
                     log::debug!(target: "nvright::keys", "  (synthetic event, ignored)");
+                    return;
+                }
+                // Keys the input method is composing with are its own.
+                if self.state.preedit.is_some() {
                     return;
                 }
                 if self.shortcut(key) {
@@ -1223,23 +1477,35 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::Focused(gained) => {
+                self.focused = *gained;
                 self.send(NvimCommand::Focus(*gained));
                 if *gained && let Some(window) = &self.window {
                     window.request_redraw();
                 }
                 return;
             }
+            WindowEvent::ThemeChanged(theme) => {
+                if self.appearance != Some(*theme) {
+                    self.appearance = Some(*theme);
+                    self.send_appearance();
+                    self.update_titlebar();
+                }
+                return;
+            }
+            WindowEvent::Ime(ime) => {
+                self.on_ime(ime.clone());
+                return;
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.set_zoom(self.zoom * (1.0 + *delta as f32));
+                return;
+            }
             WindowEvent::DroppedFile(path) => {
-                let dir = path.is_dir();
-                let split = ctrl_down(self.mods.ctrl);
-                let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
-                // log::info!("dropped {path}");
-                self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
+                let split = ctrl_down(self.mods.primary());
+                self.open_path(path, split);
             }
             WindowEvent::CloseRequested => {
-                if self.nvim.send(NvimCommand::Quit).is_err() {
-                    event_loop.exit();
-                }
+                self.quit(event_loop);
                 return;
             }
             _ => {}
@@ -1305,6 +1571,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(err) => return self.fail(event_loop, err),
                 }
                 self.show_when_ready(presented);
+                self.place_ime();
             }
             _ => {}
         }
@@ -1402,6 +1669,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Recent(event) if !self.config.hidden => {
+                #[cfg(target_os = "macos")]
+                {
+                    let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
+                        &event;
+                    crate::macos::note_recent(&e.path);
+                }
                 let recent = self.recent.get_or_insert_with(crate::jumplist::Recent::load);
                 if recent.add(event) {
                     recent.save();
@@ -1428,6 +1701,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.wheel_lines = (hor, ver);
             }
             UserEvent::PreviewMsg(msg) => self.on_preview_msg(msg),
+            UserEvent::Open(requests) => self.on_open(requests),
+            UserEvent::Menu(action) => self.on_menu(action),
+            UserEvent::Quit => self.quit(event_loop),
+            UserEvent::Badge(errors, percent) => self.on_badge(errors, percent),
+            UserEvent::Attention => self.attention(),
             UserEvent::VSync => {
                 if self.animating
                     && self.animation_frame_due()
@@ -1452,6 +1730,7 @@ fn ctrl_down(_tracked: bool) -> bool {
 fn ctrl_down(tracked: bool) -> bool {
     tracked
 }
+
 
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 
@@ -1508,4 +1787,52 @@ fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAtt
 #[cfg(not(windows))]
 fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     attrs
+}
+
+#[cfg(target_os = "macos")]
+fn mac_option_as_alt(keys: crate::input::OptionAsAlt) -> winit::platform::macos::OptionAsAlt {
+    use crate::input::OptionAsAlt as Keys;
+    use winit::platform::macos::OptionAsAlt;
+    match keys {
+        Keys::None => OptionAsAlt::None,
+        Keys::Left => OptionAsAlt::OnlyLeft,
+        Keys::Right => OptionAsAlt::OnlyRight,
+        Keys::Both => OptionAsAlt::Both,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn badge_label(errors: u64, percent: Option<u8>) -> String {
+    match (percent, errors) {
+        (Some(p), _) => format!("{p}%"),
+        (None, 0) => String::new(),
+        (None, n) => n.to_string(),
+    }
+}
+
+// Relative luminance below the middle grey.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_dark(rgb: u32) -> bool {
+    let c = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0) < 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_shows_progress_then_errors() {
+        assert_eq!(badge_label(3, Some(40)), "40%");
+        assert_eq!(badge_label(3, None), "3");
+        assert_eq!(badge_label(0, None), "");
+    }
+
+    #[test]
+    fn dark_backgrounds() {
+        assert!(is_dark(0x1e1e2e));
+        assert!(!is_dark(0xeff1f5));
+        assert!(is_dark(0x707070));
+        assert!(!is_dark(0x909090));
+    }
 }

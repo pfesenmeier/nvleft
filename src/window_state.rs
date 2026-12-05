@@ -166,7 +166,9 @@ pub fn set_blur(window: &winit::window::Window, on: bool) {
 }
 
 #[cfg(not(windows))]
-pub fn set_blur(_window: &winit::window::Window, _on: bool) {}
+pub fn set_blur(window: &winit::window::Window, on: bool) {
+    window.set_blur(on);
+}
 
 #[cfg(test)]
 mod tests {

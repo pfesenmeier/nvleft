@@ -53,6 +53,36 @@ pub const OPTIONS: &[Opt] = &[
     opt("preview-width", Kind::Number, true, "markdown preview, 0.2-0.8"),
     opt("preview-font", Kind::Font, true, "markdown preview font"),
     opt("preview-font-size", Kind::Number, true, "points, empty = the editor's"),
+    opt(
+        "ime",
+        Kind::Choice(crate::config::Ime::NAMES),
+        true,
+        "when an input method composes: insert, always, never",
+    ),
+    opt(
+        "system-background",
+        Kind::Bool,
+        true,
+        "'background' follows the system's light/dark mode",
+    ),
+    opt(
+        "font-smoothing",
+        Kind::Bool,
+        false,
+        "macOS: the system's heavier text strokes (Core Text)",
+    ),
+    opt(
+        "titlebar-colors",
+        Kind::Bool,
+        true,
+        "macOS: title bar in the colorscheme's background",
+    ),
+    opt(
+        "option-as-alt",
+        Kind::Choice(crate::input::OptionAsAlt::NAMES),
+        true,
+        "macOS: Option keys that are Alt, the others type characters",
+    ),
     opt("shell", Kind::Text, false, "login shell nvim starts from"),
     opt("nvim", Kind::Text, false, "nvim to run, e.g. a nightly build"),
 ];

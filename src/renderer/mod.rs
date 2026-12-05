@@ -18,7 +18,7 @@ use cosmic_text::FontSystem;
 use winit::window::Window;
 
 use crate::config::Config;
-use crate::editor::{CellText, EditorState, GridChange, Layer, MAIN_GRID};
+use crate::editor::{Cell, CellText, EditorState, GridChange, Layer, MAIN_GRID, Row};
 use crate::kitty::{FitKey, Fitted};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
@@ -68,6 +68,9 @@ pub struct Renderer {
     ui_images: Vec<Instance>,
     mcursors: Vec<Instance>,
     ui_range: std::ops::Range<u32>,
+    // Input method text over the cursor, and the cursor cell it starts at (x, y, w, h).
+    preedit_range: std::ops::Range<u32>,
+    cursor_cell: Option<[f32; 4]>,
     scrolling: HashMap<GridId, Scrolling>,
     scroll_duration: Duration,
     animating: bool,
@@ -154,7 +157,7 @@ impl Renderer {
         } else {
             config.antialias
         };
-        let raster = Rasterizer::new(antialias, gpu.dual_source);
+        let raster = Rasterizer::new(antialias, gpu.dual_source, config.font_smoothing);
         let atlas = Atlas::new(&gpu.device);
         let pipeline = CellPipeline::new(
             &gpu.device,
@@ -196,6 +199,8 @@ impl Renderer {
             ui_images: Vec::new(),
             mcursors: Vec::new(),
             ui_range: 0..0,
+            preedit_range: 0..0,
+            cursor_cell: None,
             scrolling: HashMap::new(),
             scroll_duration: Duration::from_millis(config.scroll_animation_ms),
             animating: false,
@@ -427,6 +432,8 @@ impl Renderer {
         self.segments.clear();
         self.cursor_quad = None;
         self.cursor_text = 0..0;
+        self.preedit_range = 0..0;
+        self.cursor_cell = None;
         self.mcursors.clear();
         self.process_changes(state, acquired);
         if !state.grids.is_empty() {
@@ -465,6 +472,10 @@ impl Renderer {
         self.instances.extend_from_slice(&self.mcursors);
         self.ui_range = ui_start..self.instances.len() as u32;
         self.assemble_preview();
+        if self.assemble_preedit(state) {
+            self.cursor_quad = None;
+            self.cursor_text = 0..0;
+        }
         self.animating = scrolling
             || cursor_moving
             || !self.fades.is_empty()
@@ -559,6 +570,12 @@ impl Renderer {
                 };
                 self.pipeline.draw(&mut pass, &[text], size);
             }
+            let preedit = Segment {
+                range: self.preedit_range.clone(),
+                scissor: None,
+                replace: false,
+            };
+            self.pipeline.draw(&mut pass, &[preedit], size);
             if let Some(panel) = self.preview.panel {
                 let rects = Segment {
                     range: self.preview.rect_range.clone(),
@@ -595,6 +612,88 @@ impl Renderer {
             render: presented - acquired,
             presented,
         }))
+    }
+
+    // Where the cursor was drawn last frame, in window pixels: x, y, width, height.
+    pub fn cursor_cell(&self) -> Option<[f32; 4]> {
+        self.cursor_cell
+    }
+
+    // Draws the text an input method is composing over the cursor, underlined,
+    // with a bar at its caret. Returns whether there was any.
+    fn assemble_preedit(&mut self, state: &mut EditorState) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+
+        let Some(preedit) = state.preedit.clone().filter(|p| !p.text.is_empty()) else {
+            return false;
+        };
+        let Some([x, y, _, _]) = self.cursor_cell else {
+            return false;
+        };
+        let mut cells = Vec::new();
+        let mut caret_col = None;
+        for (byte, grapheme) in preedit.text.grapheme_indices(true) {
+            if preedit.caret == Some(byte) {
+                caret_col = Some(cells.len());
+            }
+            cells.push(Cell {
+                text: state.text.intern(grapheme),
+                hl: 0,
+            });
+            if grapheme.width() > 1 {
+                cells.push(Cell {
+                    text: CellText::EMPTY,
+                    hl: 0,
+                });
+            }
+        }
+        if preedit.caret == Some(preedit.text.len()) {
+            caret_col = Some(cells.len());
+        }
+        let width = cells.len();
+        let row = Row {
+            id: u64::MAX,
+            cells,
+            dirty: true,
+        };
+        let ctx = RowContext {
+            hl: &state.hl,
+            text: &state.text,
+            metrics: self.fonts.metrics,
+            queue: &self.gpu.queue,
+            paint_default_bg: true,
+            placements: &state.images,
+            images: &self.kitty_images,
+        };
+        let mut out = RowInstances::default();
+        if self
+            .builder
+            .build(&row, &ctx, &mut self.fonts, &mut self.raster, &mut self.atlas, &mut out)
+            .is_err()
+        {
+            log::warn!("atlas full, input method text not drawn");
+            return false;
+        }
+        let m = self.fonts.metrics;
+        let fg = state.hl.defaults().fg;
+        let start = self.instances.len() as u32;
+        self.instances
+            .extend(out.bg.iter().chain(&out.fg).map(|i| shifted(i, x, y)));
+        self.instances.push(Instance::solid(
+            x,
+            y + m.underline_y,
+            width as f32 * m.width,
+            m.stroke,
+            fg,
+        ));
+        if let Some(col) = caret_col {
+            let bar = (self.scale as f32).round().max(1.0);
+            self.instances
+                .push(Instance::solid(x + col as f32 * m.width, y, bar, m.height, fg));
+        }
+        self.preedit_range = start..self.instances.len() as u32;
+        true
     }
 
     fn prepare_ui_images(&mut self, state: &EditorState) -> Result<(), AtlasFull> {
@@ -1167,6 +1266,7 @@ impl Renderer {
         let x = ox + cursor.col as f32 * m.width;
         let y = oy + cursor.row as f32 * m.height;
         let w = m.width * if wide { 2.0 } else { 1.0 };
+        self.cursor_cell = Some([x, y + dy, w, m.height]);
         let fraction = mode.cell_percentage as f32 / 100.0;
         let rect = match mode.cursor_shape {
             CursorShape::Block => [x, y, w, m.height],

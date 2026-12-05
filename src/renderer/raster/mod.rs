@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod coretext;
 #[cfg(windows)]
 mod dwrite;
 
@@ -37,11 +39,14 @@ pub enum Antialias {
 pub struct Rasterizer {
     #[cfg(windows)]
     dwrite: Option<dwrite::DWrite>,
+    #[cfg(target_os = "macos")]
+    coretext: coretext::CoreText,
     #[cfg_attr(not(windows), allow(dead_code))]
     subpixel: bool,
     params: TextParams,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn default_params() -> TextParams {
     TextParams {
         gamma_ratios: gamma_ratios(1.8),
@@ -52,7 +57,7 @@ fn default_params() -> TextParams {
 
 impl Rasterizer {
     #[cfg(windows)]
-    pub fn new(wanted: Antialias, dual_source: bool) -> Self {
+    pub fn new(wanted: Antialias, dual_source: bool, _smoothing: bool) -> Self {
         let (dwrite, params, subpixel) = match dwrite::DWrite::new() {
             Ok(dw) => {
                 let s = dw.settings;
@@ -101,8 +106,26 @@ impl Rasterizer {
         }
     }
 
-    #[cfg(not(windows))]
-    pub fn new(_wanted: Antialias, _dual_source: bool) -> Self {
+    // Core Text's coverage is final: no gamma or contrast correction on top.
+    #[cfg(target_os = "macos")]
+    pub fn new(_wanted: Antialias, _dual_source: bool, smoothing: bool) -> Self {
+        log::info!(
+            "text: Core Text, font smoothing {}",
+            if smoothing { "on" } else { "off" }
+        );
+        Self {
+            coretext: coretext::CoreText::new(smoothing),
+            subpixel: false,
+            params: TextParams {
+                gamma_ratios: gamma_ratios(1.0),
+                enhanced_contrast: 0.0,
+                grayscale_enhanced_contrast: 0.0,
+            },
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn new(_wanted: Antialias, _dual_source: bool, _smoothing: bool) -> Self {
         Self {
             subpixel: false,
             params: default_params(),
@@ -124,6 +147,10 @@ impl Rasterizer {
                     key.glyph_id
                 ),
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(glyph) = self.coretext.rasterize(&fonts.system, key) {
+            return glyph;
         }
         rasterize_swash(fonts, key)
     }

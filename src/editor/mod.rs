@@ -60,6 +60,22 @@ pub struct Placement {
 
 pub const MAIN_GRID: GridId = 1;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preedit {
+    pub text: String,
+    // Byte offset of the input method's caret in `text`.
+    pub caret: Option<usize>,
+}
+
+impl EditorState {
+    // Modes that take text, where an input method should compose.
+    pub fn takes_text(&self) -> bool {
+        let m = self.mode_name.as_str();
+        m.starts_with("insert") || m.starts_with("replace") || m == "terminal"
+            || matches!(m, "cmdline_normal" | "cmdline_insert" | "cmdline_replace")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub grids: HashMap<GridId, Grid>,
@@ -70,6 +86,10 @@ pub struct EditorState {
     pub modes: Vec<ModeInfo>,
     pub mode_idx: usize,
     pub terminal_mode: bool,
+    // Name of Neovim's mode, from mode_change: "normal", "insert", "cmdline_normal", ...
+    pub mode_name: String,
+    // Text an input method is composing, drawn at the cursor until it is committed.
+    pub preedit: Option<Preedit>,
     pub busy: bool,
     pub guifont: Option<String>,
     pub linespace: i64,
@@ -219,6 +239,7 @@ impl EditorState {
                 RedrawEvent::ModeChange { name, mode_idx } => {
                     self.mode_idx = *mode_idx;
                     self.terminal_mode = name == "terminal";
+                    self.mode_name.clone_from(name);
                 }
                 RedrawEvent::BusyStart => self.busy = true,
                 RedrawEvent::BusyStop => self.busy = false,
@@ -239,7 +260,7 @@ impl EditorState {
                     flushed = true;
                     self.detect_edits();
                 }
-                RedrawEvent::Restart(_) | RedrawEvent::Unhandled(_) => {}
+                RedrawEvent::Restart(_) | RedrawEvent::Bell | RedrawEvent::Unhandled(_) => {}
             }
         }
         if viewport_scrolled {

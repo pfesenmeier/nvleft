@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 
+use crate::input::OptionAsAlt;
 use crate::renderer::raster::Antialias;
 
 #[derive(Debug, Clone)]
@@ -32,8 +33,43 @@ pub struct Config {
     pub preview_width: f32,
     pub preview_font: Option<String>,
     pub preview_font_size: Option<f32>,
+    pub option_as_alt: OptionAsAlt,
+    pub ime: Ime,
+    pub system_background: bool,
+    pub titlebar: bool,
+    pub font_smoothing: bool,
+    pub wait: bool,
     pub nvim: NvimLaunch,
     pub file: Option<std::path::PathBuf>,
+}
+
+// When the window lets an input method compose text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ime {
+    Insert,
+    Always,
+    Never,
+}
+
+impl Ime {
+    pub const NAMES: &[&str] = &["insert", "always", "never"];
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "insert" => Self::Insert,
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +81,8 @@ pub struct NvimLaunch {
     pub shell: Option<String>,
     pub no_wsl: bool,
     pub args: Vec<String>,
+    // More Vim script for the --cmd that sets up the GUI.
+    pub setup: Option<String>,
 }
 
 impl Default for NvimLaunch {
@@ -57,6 +95,7 @@ impl Default for NvimLaunch {
             shell: None,
             no_wsl: false,
             args: Vec::new(),
+            setup: None,
         }
     }
 }
@@ -93,6 +132,12 @@ impl Default for Config {
             preview_width: 0.45,
             preview_font: None,
             preview_font_size: None,
+            option_as_alt: OptionAsAlt::Both,
+            ime: Ime::Insert,
+            system_background: false,
+            titlebar: true,
+            font_smoothing: true,
+            wait: false,
             nvim: NvimLaunch::default(),
             file: None,
         }
@@ -105,7 +150,7 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --log <filter>          log filter, e.g. \"info\" or \"warn,nvright=debug\"
   --present-mode <mode>   fifo | fifo-relaxed | mailbox | immediate (default: mailbox if available, else fifo)
   --bg <#rrggbb>          initial background color
-  --font <family>         font (default: from 'guifont', then Cascadia Mono)
+  --font <family>         font (default: from 'guifont', then Cascadia Mono, Menlo on macOS)
   --font-size <points>    font size (default: from 'guifont', then 12)
   --antialias <mode>      subpixel | grayscale (default: subpixel, if ClearType is on)
   --font-weight <weight>  text weight, 100-900 (default: from 'guifont' :wNNN, then 400)
@@ -124,14 +169,27 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --no-multicursor        leave Neovim 0.13 multicursors as highlighted cells
   --backdrop <0-1>        dimming behind a focused float, 0 = off (default: 0.3)
   --opacity <0.1-1>       opacity of the default background, text stays opaque (default: 1)
-  --blur                  blur what's behind the window (Windows 11 acrylic, needs opacity < 1)
+  --blur                  blur what's behind the window (Windows 11 acrylic or macOS, needs opacity < 1)
   --background-image <path>  image under the text, scaled to cover the window
   --background-image-opacity <0-1>  how much of it shows through the background (default: 0.2)
   --hidden                for automated tests: never shown or focused, no window.toml,
                           a posted WM_APP+0x52 (wParam = n) saves %TEMP%\\re_snap_<pid>_<n>.png
   --preview-width <0.2-0.8>  width of the markdown preview panel (default: 0.45)
-  --preview-font <family>    font of the preview (default: Segoe UI)
+  --preview-font <family>    font of the preview (default: Segoe UI, Helvetica Neue on macOS)
   --preview-font-size <points> text size of the preview (default: the editor's)
+  --ime <when>            insert | always | never: when an input method (Japanese,
+                          Chinese, Korean, dead keys) composes text. insert = in
+                          Insert, Replace and terminal mode and on the command line
+                          (default: insert)
+  --system-background     set 'background' to the system's light or dark mode,
+                          and follow it (g:nvright_appearance is always set)
+  --no-font-smoothing     macOS: thinner text, without the system's font smoothing
+  --no-titlebar-colors    macOS: keep the system's title bar instead of painting it
+                          in the colorscheme's background
+  --wait, -f              macOS: stay in the foreground until the window closes,
+                          for $EDITOR (default: return to the shell at once)
+  --option-as-alt <keys>  macOS: both | left | right | none, which Option keys are Alt
+                          in mappings, the others type characters like é (default: both)
 
   --nvim <path>           nvim executable (default: nvim)
   --wsl <path>            WSL executable (default: wsl.exe)
@@ -143,11 +201,11 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   -h, --help              show this message
 
 The same options (without --) can go in config.toml, in
-%APPDATA%\\nvright\\ on Windows or ~/.config/nvright/ on Linux;
+%APPDATA%\\nvright\\ on Windows or ~/.config/nvright/ on macOS and Linux;
 the command line wins. E.g.:  font = \"FiraCode Nerd Font\"
 font-weight = 500,  latency = true,  args = [\"-u\", \"~/alt.lua\"].
 
-useful environment variables: WGPU_BACKEND=dx12|vulkan|gl";
+useful environment variables: WGPU_BACKEND=dx12|vulkan|metal|gl";
 
 impl Config {
     pub fn load(args: impl IntoIterator<Item = String>) -> Result<Self> {
@@ -179,9 +237,15 @@ impl Config {
             }
         }
         config.apply_args(args)?;
-        if cfg!(windows) && !config.nvim.no_wsl {
+        if !cfg!(windows) {
+            config.nvim.no_wsl = true;
+            #[cfg(target_os = "macos")]
+            if config.nvim.cwd.is_none() {
+                config.nvim.cwd = finder_cwd();
+            }
+        } else if !config.nvim.no_wsl {
             config.nvim.infer_wsl_location();
-        } else if cfg!(windows) && config.nvim.shell.as_deref().is_some_and(|s| s.starts_with('/')) {
+        } else if config.nvim.shell.as_deref().is_some_and(|s| s.starts_with('/')) {
             config.nvim.shell = None;
         }
         Ok(config)
@@ -224,9 +288,11 @@ impl Config {
                 "--config" => {
                     args.next();
                 }
-                "--latency" | "--no-wsl" | "--blur" | "--hidden" => {
-                    self.set_flag(&arg[2..], true)?
-                }
+                "--latency" | "--no-wsl" | "--blur" | "--hidden" | "--system-background"
+                | "--wait" => self.set_flag(&arg[2..], true)?,
+                "-f" => self.wait = true,
+                "--no-titlebar-colors" => self.titlebar = false,
+                "--no-font-smoothing" => self.font_smoothing = false,
                 "--no-multigrid" => self.multigrid = false,
                 "--no-floating-shadow" => self.floating_shadow = false,
                 "--no-ui-img" => self.ui_img = false,
@@ -257,6 +323,10 @@ impl Config {
             "multicursor" => self.multicursor = on,
             "blur" => self.blur = on,
             "hidden" => self.hidden = on,
+            "system-background" => self.system_background = on,
+            "wait" => self.wait = on,
+            "titlebar-colors" => self.titlebar = on,
+            "font-smoothing" => self.font_smoothing = on,
             _ => bail!("unknown or non-boolean option: {key}"),
         }
         Ok(())
@@ -264,7 +334,7 @@ impl Config {
 
     pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
-            "floating-shadow" | "multigrid" | "blur" => {
+            "floating-shadow" | "multigrid" | "blur" | "system-background" | "titlebar-colors" | "font-smoothing" => {
                 let on = match value {
                     "true" | "on" | "yes" | "1" => true,
                     "false" | "off" | "no" | "0" => false,
@@ -314,6 +384,11 @@ impl Config {
             "preview-width" => self.preview_width.to_string(),
             "preview-font" => opt(&self.preview_font),
             "preview-font-size" => num(self.preview_font_size),
+            "option-as-alt" => self.option_as_alt.name().into(),
+            "ime" => self.ime.name().into(),
+            "system-background" => self.system_background.to_string(),
+            "titlebar-colors" => self.titlebar.to_string(),
+            "font-smoothing" => self.font_smoothing.to_string(),
             "shell" => opt(&self.nvim.shell),
             "nvim" => self.nvim.nvim.clone(),
             _ => return None,
@@ -349,6 +424,11 @@ impl Config {
             "preview-width" => self.preview_width = d.preview_width,
             "preview-font" => self.preview_font = d.preview_font,
             "preview-font-size" => self.preview_font_size = d.preview_font_size,
+            "option-as-alt" => self.option_as_alt = d.option_as_alt,
+            "ime" => self.ime = d.ime,
+            "system-background" => self.system_background = d.system_background,
+            "titlebar-colors" => self.titlebar = d.titlebar,
+            "font-smoothing" => self.font_smoothing = d.font_smoothing,
             "shell" => self.nvim.shell = d.nvim.shell,
             "nvim" => self.nvim.nvim = d.nvim.nvim,
             _ => {}
@@ -436,6 +516,15 @@ impl Config {
                         .with_context(|| format!("invalid size: {value}"))?,
                 )
             }
+            "ime" => {
+                self.ime = Ime::parse(value)
+                    .with_context(|| format!("invalid ime: {value} (insert, always, never)"))?
+            }
+            "option-as-alt" => {
+                self.option_as_alt = OptionAsAlt::parse(value).with_context(|| {
+                    format!("invalid option-as-alt: {value} (both, left, right, none)")
+                })?
+            }
             "nvim" => self.nvim.nvim = value.to_string(),
             "wsl" => self.nvim.wsl = value.to_string(),
             "distro" => self.nvim.distro = Some(value.to_string()),
@@ -464,6 +553,16 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
         let _ = std::fs::rename(&old, &dir);
     }
     Some(dir)
+}
+
+// Apps opened from the Finder or the Dock start in /: use the home folder instead.
+#[cfg(target_os = "macos")]
+fn finder_cwd() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    if cwd != std::path::Path::new("/") {
+        return None;
+    }
+    std::env::var("HOME").ok()
 }
 
 pub fn parse_weight(value: &str) -> Result<u16> {

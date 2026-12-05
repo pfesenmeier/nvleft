@@ -174,6 +174,14 @@ impl Handler for RedrawHandler {
                 }
                 None => log::debug!("vim.ui.img: unrecognized notification"),
             },
+            "nvright_badge" => {
+                let n = |i: usize| args.get(i).and_then(Value::as_i64).unwrap_or(-1);
+                let percent = u8::try_from(n(1)).ok();
+                let _ = self.proxy.send_event(UserEvent::Badge(n(0).max(0) as u64, percent));
+            }
+            "nvright_attention" => {
+                let _ = self.proxy.send_event(UserEvent::Attention);
+            }
             "nvright_wheel" => {
                 let n = |i: usize| args.get(i).and_then(Value::as_u64).unwrap_or(0) as f64;
                 let _ = self.proxy.send_event(UserEvent::WheelLines(n(0), n(1)));

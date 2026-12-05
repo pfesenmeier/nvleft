@@ -38,10 +38,11 @@ Nothing here is a promise, and anything that makes typing slower or text worse w
 - [ ] Windows paths as command line arguments
 - [ ] "Open with nvright" in the Explorer menus of files and folders (`nvright --register`)
 - [ ] a notification when a newer release is out
-- [ ] IME candidate window and emoji panel at the cursor
+- [x] IME candidate window at the cursor
+- [ ] the emoji panel (Win+.) at the cursor
 - [ ] OpenType font features: stylistic sets, character variants, ligatures off
 - [ ] title bar in the colorscheme's colors
-- [ ] `background` following the Windows light/dark mode
+- [x] `background` following the Windows light/dark mode (`system-background`)
 - [ ] LSP and other progress on the taskbar button, red dot for errors
 - [ ] file icons drawn as images: Symbols built in, or any VS Code icon theme
 
@@ -66,7 +67,36 @@ Nothing here is a promise, and anything that makes typing slower or text worse w
 I wrote "not planned" here, and I meant it. Then I ran it on my laptop out of
 boredom and the window came up. Rough edges, no package yet.
 
+## macOS
+
+This fork builds a native `nvright.app`: Metal, the login shell's environment
+when opened from the Finder, Cmd shortcuts, Option as Alt. Next, roughly in
+order (compared with Neovide, MacVim and VimR):
+
+- [x] **Open With, dropping on the Dock icon, `nvright://open?url=file://...&line=N`**
+  (the TextMate/MacVim URL format, for stack traces and other tools)
+- [x] **a menu bar** – app, File, Edit, View and Window menus; Quit from the
+  menu, the Dock or logout goes through `:confirm qa`
+- [x] **IME** – Japanese, Chinese and Korean input with preedit drawn at the
+  cursor (Windows too)
+- [x] **light/dark mode** – `g:nvright_appearance` and a `User NvrightAppearance`
+  event, like MacVim's `OSAppearanceChanged`; `system-background` sets
+  `'background'` (Windows too)
+- [x] **title bar in the colorscheme's colors** – the title bar takes the
+  default background when it matches the system's light or dark mode
+- [x] **`nvright` on the PATH** from the app bundle, with a `--wait` mode for
+  `$EDITOR` and git, like `mvim -f`
+- [x] **recent files in the Dock menu** and Open Recent, through
+  `NSDocumentController`, fed by the same events as the jump list
+- [x] **Dock badge and bounce** for errors and LSP progress, and when a terminal job ends
+- [x] text rasterized by Core Text (`font-smoothing`)
+- [x] a Homebrew cask; notarization so Gatekeeper doesn't block the download
+  (runs once the Developer ID secrets are set, see the release workflow)
+
+Not planned on macOS: native window tabs (one process per window here),
+Touch Bar, Services, ODB editor, Quick Look, Sparkle updates.
+
 ## Not planned
 
-A native macOS build. Tabs, file tree, command palette: plugins do these
+Tabs, file tree, command palette: plugins do these
 better. A minimap.

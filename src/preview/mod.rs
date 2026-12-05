@@ -296,6 +296,10 @@ impl Preview {
                 svg_fonts.set_sans_serif_family("Arial");
                 svg_fonts.set_serif_family("Times New Roman");
                 svg_fonts.set_monospace_family("Consolas");
+            } else if cfg!(target_os = "macos") {
+                svg_fonts.set_sans_serif_family("Helvetica");
+                svg_fonts.set_serif_family("Times");
+                svg_fonts.set_monospace_family("Menlo");
             }
             self.fonts = Some(Arc::new(svg_fonts));
             self.worker = Some(spawn_worker(locale, db, self.sink.clone()));

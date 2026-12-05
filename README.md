@@ -101,7 +101,8 @@ The longer story is [on my blog](https://johnright.github.io/posts/nvright-laten
 
 ## Requirements
 
-- Windows 10/11 with a Vulkan or DX12 GPU.
+- Windows 10/11 with a Vulkan or DX12 GPU, or macOS 11 or newer (see
+  [macOS](#macos)).
 - WSL with Neovim 0.12.5 or newer installed in the distro (tested with 0.12.6
   and the 0.13 nightly).
 - A Nerd Font if your config uses icons.
@@ -135,6 +136,101 @@ Launch that copy. An `.exe` run from the WSL filesystem is sometimes a stale
 cached version. Installing fails while an instance is running, since Windows
 locks the file.
 
+## macOS
+
+This fork also runs natively on macOS (Apple silicon or Intel), with Neovim
+installed on the Mac itself, e.g. `brew install neovim`. Build on the Mac:
+
+```sh
+scripts/build-mac.sh             # target/release/nvright.app
+scripts/build-mac.sh --install   # also copies it to ~/Applications
+```
+
+Or, once a release is published, from the cask in this repository:
+
+```sh
+brew tap pfesenmeier/nvleft https://github.com/pfesenmeier/nvleft
+brew install --cask nvright      # nvright.app and the nvright command
+```
+
+Tagging `v*` runs `.github/workflows/release-macos.yml`, which builds both
+architectures and attaches them to the release. With the Developer ID secrets
+listed at its top, it also signs and notarizes the app; without them the app
+is ad-hoc signed and the cask clears the quarantine flag.
+
+Differences from Windows:
+
+- Text is rasterized by Core Text, so it looks as in other Mac apps, drawn
+  on Metal. `font-smoothing = false` (`--no-font-smoothing`) gives the
+  thinner strokes of smoothing turned off in System Settings. Color emoji,
+  synthetic bold and italic, and variable fonts at another weight go through
+  swash. Font sizes use the Mac's 72 dpi, so `h12` in `guifont` is the size
+  Terminal shows for 12pt. The fallback font is Menlo.
+- The title bar takes the colorscheme's background when it is light in light
+  mode or dark in dark mode (`titlebar-colors = false` to keep the system's).
+- Files you open show in the Dock menu and in File > Open Recent.
+- The Dock icon shows the number of errors in diagnostics, or the progress of
+  an LSP job, and bounces once when a terminal job ends while nvright is in
+  the background. Call `_G.nvright_attention()` from your config to bounce it
+  yourself, e.g. when a long build finishes.
+- Opened from the Finder or the Dock, nvright reads your login shell's
+  environment first (`$SHELL -l -c '/usr/bin/env -0'`, which works in zsh,
+  bash, fish and nu), so Neovim gets Homebrew's `PATH` and whatever your
+  shell config sets. That runs while the window opens. Started from a
+  terminal, it just inherits the terminal's environment. Opened from the
+  Finder, it starts in your home folder.
+- A menu bar with the usual items: Settings (Cmd+,, the `:Nvright` picker),
+  Hide, Quit, New Window (Cmd+N), Save, Undo/Redo, Cut/Copy/Paste, Select All,
+  Markdown Preview (Cmd+Shift+M), zoom (Cmd+=/-/0, or pinch), Minimize, Full
+  Screen (Cmd+Ctrl+F). Quit, from the menu, the Dock or logout, asks Neovim
+  with `:confirm qa` instead of closing on unsaved buffers.
+- Paste (Cmd+V) is the GUI's, for text or an image. Save, Undo, Redo, Cut,
+  Copy and Select All send `<D-s>`, `<D-z>`, `<D-Z>`, `<D-x>`, `<D-c>` and
+  `<D-a>` to Neovim, mapped by default to `:update`, undo, redo, `"+d`,
+  `"+y` and `ggVG`. These mappings are made before your config loads, so you
+  can remap them. Every other Cmd key reaches Neovim as `<D-...>`. Cmd+click
+  follows links, Cmd while dropping a file opens a split.
+- Files opened from the Finder (Open With, or double-click once nvright is
+  the default app for a type) or dropped on the Dock icon open in nvright; a
+  folder becomes the working directory. `scripts/build-mac.sh --install`
+  registers the types, at a low rank so no other app's defaults change.
+- `nvright://open?url=file:///path/to/file&line=12&column=3` opens a file at
+  a line, the URL format of TextMate and MacVim (the file URL's own escapes
+  are escaped again, `%2520` for a space). Tools that link to an editor, like
+  error pages or stack traces, can use it. `url` can also be a plain path.
+- `scripts/build-mac.sh --install` also puts an `nvright` command in
+  `~/.local/bin` (`NVRIGHT_BIN=... ` for another folder). From a terminal it
+  opens the window and gives the shell back at once, like `open`. With
+  `--wait` (or `-f`) it stays until the window closes, for
+  `export EDITOR="nvright --wait"` and `git commit`.
+- Both Option keys are Alt, so `<A-j>` mappings work. With
+  `option-as-alt = "left"` the right Option key types characters like é again
+  (`right` and `none` work too).
+- `opacity` and `blur` work, the blur is the system's.
+
+### Input methods and light/dark mode
+
+These work on Windows too.
+
+- Input methods (Japanese, Chinese, Korean, and dead keys like Option+E then
+  E for é on a Mac) compose at the cursor: the text being composed is drawn
+  underlined over it, the candidate window opens under it, and Neovim gets
+  the finished text. By default (`ime = "insert"`) they are on only in Insert
+  and Replace mode, on the command line and in terminal mode, so a Japanese
+  input source doesn't eat `j` in Normal mode. `ime = "always"` or `"never"`
+  change that.
+- `g:nvright_appearance` is `'light'` or `'dark'`, the system's mode, set
+  before your config runs. When the mode changes, nvright updates it and fires
+  `User NvrightAppearance`. With `system-background = true` it also sets
+  `'background'`, which reloads your colorscheme in its light or dark variant:
+
+  ```lua
+  vim.api.nvim_create_autocmd('User', {
+    pattern = 'NvrightAppearance',
+    callback = function(ev) vim.cmd.colorscheme(ev.data.appearance == 'dark' and 'tokyonight' or 'dayfox') end,
+  })
+  ```
+
 ## Usage
 
 ```
@@ -164,6 +260,10 @@ Started from a WSL terminal, Neovim opens in the current folder of that distro.
 | `--preview-width <0.2-0.8>` | 0.45 | share of the window taken by the markdown preview |
 | `--preview-font <family>` | Segoe UI | font of the markdown preview |
 | `--preview-font-size <pt>` | the editor font size | text size of the markdown preview |
+| `--wait`, `-f` | | macOS: stay until the window closes (`$EDITOR`) |
+| `--system-background` | | set `'background'` from the system's light/dark mode |
+| `--no-titlebar-colors` | | macOS: keep the system's title bar colors |
+| `--no-font-smoothing` | | macOS: thinner text, without font smoothing |
 | `--no-floating-shadow` | | no shadows under floating windows |
 | `--no-ui-img` | | leave `vim.ui.img` to Neovim (0.13+) |
 | `--no-multicursor` | | draw Neovim 0.13 multicursors as plain highlights, not as cursors |
