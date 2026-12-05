@@ -306,6 +306,12 @@ impl App {
         let fonts = self.fonts.take().context("fonts already taken")?;
         let request = self.font_request();
         let renderer = Renderer::new(window.clone(), &self.config, fonts, request)?;
+        // macOS sends no redraw events to a hidden window, so waiting for the
+        // first frame before showing it would keep it hidden forever.
+        #[cfg(target_os = "macos")]
+        if !self.config.hidden {
+            window.set_visible(true);
+        }
         window.request_redraw();
         self.refresh = refresh_interval(&window);
         if let Some(vsync) = &self.vsync {
@@ -1480,6 +1486,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.focused = *gained;
                 self.send(NvimCommand::Focus(*gained));
                 if *gained && let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return;
+            }
+            // Frames are skipped while the window is hidden (another Space,
+            // minimized, covered), so draw again once it can be seen.
+            WindowEvent::Occluded(false) => {
+                if let Some(window) = &self.window {
                     window.request_redraw();
                 }
                 return;
