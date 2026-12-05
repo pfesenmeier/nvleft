@@ -69,6 +69,12 @@ async fn session(
             .context("nvim_ui_attach failed")?;
         log::info!("ui_attach done after {:?}", started.elapsed());
         tokio::spawn(install_lua(nvim.clone(), lua));
+        if !bridged
+            && cfg!(not(windows))
+            && let Err(err) = nvim.exec_lua(EXIT_WITH_PARENT, vec![]).await
+        {
+            log::warn!("cannot tie the server to nvright's process: {err}");
+        }
         if tie_to_gui && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await {
             log::warn!(":restart: cannot tie the server to the window: {err}");
         }
@@ -198,6 +204,31 @@ fn terminate(child: &mut tokio::process::Child) {
 
 const UNTIE_FROM_GUI: &str =
     "pcall(vim.api.nvim_del_augroup_by_name, 'nvright_exit_with_gui')";
+
+// For the server this window starts. It exits by itself when its stdio
+// closes, except after :connect, where Neovim closes that channel and keeps
+// running. Then, if nvright dies without stopping it (killed, crashed), it
+// would be left over: it checks every 2 s that nvright is still its parent.
+// Windows has a job object for this.
+const EXIT_WITH_PARENT: &str = r#"
+local uv = vim.uv
+local parent = uv.os_getppid()
+local timer = uv.new_timer()
+timer:start(2000, 2000, function()
+  if uv.os_getppid() == parent then
+    return
+  end
+  timer:stop()
+  timer:close()
+  vim.schedule(function()
+    if #vim.fn.getbufinfo({ bufmodified = 1 }) == 0 then
+      vim.cmd('qall!')
+    else
+      uv.kill(uv.os_getpid(), 'sigterm')
+    end
+  end)
+end)
+"#;
 
 const EXIT_WITH_GUI: &str = r#"
 vim.api.nvim_create_autocmd('UILeave', {
