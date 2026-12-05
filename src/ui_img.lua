@@ -15,13 +15,13 @@ function M.set(data_or_id, opts)
   if type(data_or_id) == 'string' then
     last = last + 1
     state[last] = vim.deepcopy(opts)
-    vim.rpcnotify(chan, 'nvright_img', 'set', last, opts, data_or_id)
+    pcall(vim.rpcnotify, chan, 'nvright_img', 'set', last, opts, data_or_id)
     return last
   end
   local id = data_or_id
   assert(state[id], 'invalid image id: ' .. tostring(id))
   state[id] = vim.tbl_extend('force', state[id], opts)
-  vim.rpcnotify(chan, 'nvright_img', 'set', id, state[id])
+  pcall(vim.rpcnotify, chan, 'nvright_img', 'set', id, state[id])
   return id
 end
 
@@ -36,7 +36,7 @@ function M.del(id)
     local any = next(state) ~= nil
     state = {}
     if any then
-      vim.rpcnotify(chan, 'nvright_img', 'del', -1)
+      pcall(vim.rpcnotify, chan, 'nvright_img', 'del', -1)
     end
     return any
   end
@@ -44,7 +44,7 @@ function M.del(id)
     return false
   end
   state[id] = nil
-  vim.rpcnotify(chan, 'nvright_img', 'del', id)
+  pcall(vim.rpcnotify, chan, 'nvright_img', 'del', id)
   return true
 end
 

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9,7 +9,7 @@ use tokio::process::ChildStderr;
 use tokio::sync::mpsc::UnboundedReceiver;
 use winit::event_loop::EventLoopProxy;
 
-use super::handler::{RedrawHandler, Writer};
+use super::handler::{Handoff, NextServer, RedrawHandler, Writer};
 use super::launch;
 use super::{NvimCommand, coalesce};
 use crate::app::UserEvent;
@@ -42,11 +42,16 @@ async fn session(
     let started = Instant::now();
     let mut cmd = launch::command(launch);
     let mut size = (cols, rows);
-    let mut restarted = false;
+    // The server this window started, while the window is attached to
+    // another one after :connect. It runs over our stdio, so it is kept
+    // alive here: :connect back to it still works.
+    let mut first_server: Option<KeptServer> = None;
+    let mut bridged = false;
+    let mut tie_to_gui = false;
     loop {
         log::info!("starting: {:?}", cmd.as_std());
-        let restart = Arc::new(Mutex::new(None));
-        let handler = RedrawHandler::new(proxy.clone(), started, restart.clone());
+        let handoff = Arc::new(Handoff::default());
+        let handler = RedrawHandler::new(proxy.clone(), started, handoff.clone());
         let (nvim, mut io, mut child) = new_child_cmd(&mut cmd, handler)
             .await
             .with_context(|| format!("cannot start {:?}", cmd.as_std().get_program()))?;
@@ -64,18 +69,70 @@ async fn session(
             .context("nvim_ui_attach failed")?;
         log::info!("ui_attach done after {:?}", started.elapsed());
         tokio::spawn(install_lua(nvim.clone(), lua));
-        if restarted && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await {
+        if tie_to_gui && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await {
             log::warn!(":restart: cannot tie the server to the window: {err}");
         }
 
-        let io_result = {
-            let commands_done = command_loop(nvim.clone(), &mut commands, &mut size);
+        // A server reached with :connect is not ours to quit: closing the
+        // window only leaves it, as `nvim --remote-ui` does.
+        let leave_on_quit = bridged && !tie_to_gui;
+        let outcome = {
+            let commands_done =
+                command_loop(nvim.clone(), &mut commands, &mut size, leave_on_quit);
             tokio::pin!(commands_done);
             tokio::select! {
-                result = &mut io => result,
-                () = &mut commands_done => (&mut io).await,
+                result = &mut io => Outcome::Exited(result),
+                left = &mut commands_done => match left {
+                    true => Outcome::Left,
+                    false => Outcome::Exited((&mut io).await),
+                },
+                () = handoff.connected.notified() => Outcome::Connect,
             }
         };
+        let next = handoff.next.lock().unwrap().take();
+
+        if let Outcome::Left = outcome {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                nvim.exec_lua(UNTIE_FROM_GUI, vec![]),
+            )
+            .await;
+            io.abort();
+            drop(nvim);
+            drop(child);
+            if let Some(server) = first_server.take() {
+                server.close().await;
+            }
+            return Ok("left the server, which keeps running".into());
+        }
+        // :connect. Neovim already detached us and the old server goes on. It
+        // also closes the channel if it is the one this window started, so the
+        // RPC task may have ended before we were woken.
+        if let Some(NextServer::Connect(addr)) = next {
+            if bridged {
+                // A server reached through the bridge: closing the bridge
+                // only leaves it. Drop the hook that would make a server we
+                // :restart-ed exit along with the window.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    nvim.exec_lua(UNTIE_FROM_GUI, vec![]),
+                )
+                .await;
+                io.abort();
+            } else {
+                first_server = Some(KeptServer { io, child });
+            }
+            cmd = launch::bridge_command(launch, &addr)
+                .context(":connect: cannot write the bridge script")?;
+            bridged = true;
+            tie_to_gui = false;
+            let _ = proxy.send_event(UserEvent::NvimReattached);
+            continue;
+        }
+        let Outcome::Exited(io_result) = outcome else {
+            unreachable!("woken for :connect without an address");
+        };
+
         drop(nvim);
         match io_result {
             Ok(Ok(())) => {}
@@ -84,18 +141,67 @@ async fn session(
             Err(err) => log::warn!("RPC task aborted: {err}"),
         }
         let status = child.wait().await.context("waiting for the nvim process")?;
-        let Some(addr) = restart.lock().unwrap().take() else {
+        let Some(NextServer::Restart(addr)) = next else {
+            if let Some(server) = first_server.take() {
+                server.close().await;
+            }
             return Ok(format!("nvim exited ({status})"));
         };
         cmd = launch::bridge_command(launch, &addr)
             .context(":restart: cannot write the bridge script")?;
-        restarted = true;
-        let _ = proxy.send_event(UserEvent::NvimRestarted);
+        bridged = true;
+        tie_to_gui = true;
+        let _ = proxy.send_event(UserEvent::NvimReattached);
     }
 }
 
+enum Outcome {
+    Exited(Result<Result<(), Box<nvim_rs::error::LoopError>>, tokio::task::JoinError>),
+    Connect,
+    Left,
+}
+
+// After :connect, Neovim closes the stdio channel of the server this window
+// started, which keeps running as a plain server. Only its process is left.
+struct KeptServer {
+    io: tokio::task::JoinHandle<Result<(), Box<nvim_rs::error::LoopError>>>,
+    child: tokio::process::Child,
+}
+
+impl KeptServer {
+    // SIGTERM makes Neovim keep swap files for modified buffers before it
+    // exits, which a kill on drop would not.
+    async fn close(self) {
+        self.io.abort();
+        let mut child = self.child;
+        terminate(&mut child);
+        if tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .is_err()
+        {
+            log::warn!("the first nvim server did not exit, killing it");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+}
+
+const UNTIE_FROM_GUI: &str =
+    "pcall(vim.api.nvim_del_augroup_by_name, 'nvright_exit_with_gui')";
+
 const EXIT_WITH_GUI: &str = r#"
 vim.api.nvim_create_autocmd('UILeave', {
+  group = vim.api.nvim_create_augroup('nvright_exit_with_gui', { clear = true }),
   desc = 'nvright: exit with the GUI',
   callback = function()
     if #vim.api.nvim_list_uis() > 0 or vim.v.exiting ~= vim.NIL then
@@ -112,6 +218,7 @@ vim.api.nvim_create_autocmd('UILeave', {
 })
 "#;
 
+
 const WHEEL: &str = r#"
 local chan = ...
 local busy = false
@@ -122,12 +229,13 @@ local function sync()
   local s = vim.o.mousescroll
   local ver = tonumber(s:match('ver:(%d+)')) or 3
   local hor = tonumber(s:match('hor:(%d+)')) or 6
-  vim.rpcnotify(chan, 'nvright_wheel', ver, hor)
+  pcall(vim.rpcnotify, chan, 'nvright_wheel', ver, hor)
   busy = true
   vim.o.mousescroll = 'ver:1,hor:1'
   busy = false
 end
 vim.api.nvim_create_autocmd('OptionSet', {
+  group = vim.api.nvim_create_augroup('nvright_wheel', { clear = true }),
   pattern = 'mousescroll',
   desc = 'nvright: wheel multiplier',
   callback = sync,
@@ -190,11 +298,14 @@ async fn install_lua(nvim: nvim_rs::Neovim<Writer>, lua: LuaFeatures) {
     }
 }
 
+// Returns true when it stopped because the window closed and the server is
+// to be left running (`leave_on_quit`), false when the GUI side went away.
 async fn command_loop(
     nvim: nvim_rs::Neovim<Writer>,
     commands: &mut UnboundedReceiver<NvimCommand>,
     size: &mut (u64, u64),
-) {
+    leave_on_quit: bool,
+) -> bool {
     let mut pending = Vec::new();
     while let Some(first) = commands.recv().await {
         pending.push(first);
@@ -202,12 +313,15 @@ async fn command_loop(
             pending.push(next);
         }
         for cmd in coalesce(pending.drain(..)) {
-            if let NvimCommand::Resize { cols, rows } = cmd {
-                *size = (cols, rows);
+            match cmd {
+                NvimCommand::Quit if leave_on_quit => return true,
+                NvimCommand::Resize { cols, rows } => *size = (cols, rows),
+                _ => {}
             }
             execute(&nvim, cmd).await;
         }
     }
+    false
 }
 
 const SLOW_RESPONSE: Duration = Duration::from_millis(50);

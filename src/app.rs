@@ -36,7 +36,7 @@ const ZOOM_RANGE: (f32, f32) = (0.4, 4.0);
 pub enum UserEvent {
     Redraw(Vec<RedrawEvent>, Instant),
     NvimExited(Result<String, String>),
-    NvimRestarted,
+    NvimReattached,
     VSync,
     Preview(PreviewEvent),
     WheelLines(f64, f64),
@@ -1621,8 +1621,8 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::NvimExited(Err(err)) => self.fail(event_loop, anyhow::anyhow!(err)),
-            UserEvent::NvimRestarted => {
-                log::info!(":restart: attached to the new server");
+            UserEvent::NvimReattached => {
+                log::info!("attached to the new server");
                 for img in self.state.ui_images.values() {
                     self.kitty.forget(img.key);
                 }

@@ -260,7 +260,7 @@ impl EditorState {
                     flushed = true;
                     self.detect_edits();
                 }
-                RedrawEvent::Restart(_) | RedrawEvent::Bell | RedrawEvent::Unhandled(_) => {}
+                RedrawEvent::Restart(_) | RedrawEvent::Connect(_) | RedrawEvent::Bell | RedrawEvent::Unhandled(_) => {}
             }
         }
         if viewport_scrolled {

@@ -45,7 +45,7 @@ local function send()
   local key = table.concat(out, ',')
   if key ~= last then
     last = key
-    vim.rpcnotify(chan, 'nvright_mcursors', out)
+    pcall(vim.rpcnotify, chan, 'nvright_mcursors', out)
   end
 end
 
