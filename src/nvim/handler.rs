@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -12,38 +13,75 @@ use crate::app::{SettingsRequest, UserEvent};
 
 pub type Writer = Compat<ChildStdin>;
 
+// The server Neovim hands the window to with :restart or :connect.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NextServer {
+    Restart(String),
+    Connect(String),
+}
+
+// Shared between the handler and the session loop. After :connect the old
+// server keeps running and its channel stays open, so the loop is woken
+// through `connected` instead of waiting for the channel to close.
+#[derive(Default)]
+pub struct Handoff {
+    pub next: Mutex<Option<NextServer>>,
+    pub connected: tokio::sync::Notify,
+    detached: AtomicBool,
+}
+
+impl Handoff {
+    fn detached(&self) -> bool {
+        self.detached.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone)]
 pub struct RedrawHandler {
     pending: Arc<Mutex<Vec<RedrawEvent>>>,
     proxy: EventLoopProxy<UserEvent>,
     started: Instant,
     first_flush: Arc<std::sync::Once>,
-    restart: Arc<Mutex<Option<String>>>,
+    handoff: Arc<Handoff>,
 }
 
 impl RedrawHandler {
     pub fn new(
         proxy: EventLoopProxy<UserEvent>,
         started: Instant,
-        restart: Arc<Mutex<Option<String>>>,
+        handoff: Arc<Handoff>,
     ) -> Self {
         Self {
             pending: Arc::default(),
             proxy,
             started,
             first_flush: Arc::new(std::sync::Once::new()),
-            restart,
+            handoff,
         }
     }
 
     fn on_redraw(&self, args: Vec<Value>) {
+        if self.handoff.detached() {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap();
         let mut scan_from = pending.len();
         parse_redraw(args, &mut pending);
         for event in &pending[scan_from..] {
-            if let RedrawEvent::Restart(addr) = event {
-                log::info!(":restart: new server at {addr}");
-                *self.restart.lock().unwrap() = Some(addr.clone());
+            match event {
+                RedrawEvent::Restart(addr) => {
+                    log::info!(":restart: new server at {addr}");
+                    *self.handoff.next.lock().unwrap() = Some(NextServer::Restart(addr.clone()));
+                }
+                RedrawEvent::Connect(addr) => {
+                    log::info!(":connect: moving to {addr}");
+                    *self.handoff.next.lock().unwrap() = Some(NextServer::Connect(addr.clone()));
+                    self.handoff.detached.store(true, Ordering::Relaxed);
+                    self.handoff.connected.notify_one();
+                    pending.clear();
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -83,6 +121,9 @@ impl Handler for RedrawHandler {
         args: Vec<Value>,
         _nvim: Neovim<Writer>,
     ) -> Result<Value, Value> {
+        if self.handoff.detached() {
+            return Err("detached from this server".into());
+        }
         let arg = |i: usize| {
             args.get(i)
                 .and_then(Value::as_str)
@@ -120,6 +161,9 @@ impl Handler for RedrawHandler {
     }
 
     async fn handle_notify(&self, name: String, args: Vec<Value>, _nvim: Neovim<Writer>) {
+        if self.handoff.detached() {
+            return;
+        }
         match name.as_str() {
             "redraw" => self.on_redraw(args),
             "nvright_md" => match crate::preview::parse_notification(args) {

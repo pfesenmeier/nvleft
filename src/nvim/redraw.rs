@@ -91,6 +91,7 @@ pub enum RedrawEvent {
     },
     SetTitle(String),
     Restart(String),
+    Connect(String),
     Bell,
     Flush,
     Unhandled(String),
@@ -307,6 +308,7 @@ fn parse_event(name: &str, tuple: Value) -> Result<RedrawEvent> {
         "flush" => RedrawEvent::Flush,
         "bell" | "visual_bell" => RedrawEvent::Bell,
         "restart" => RedrawEvent::Restart(a.string()?),
+        "connect" => RedrawEvent::Connect(a.string()?),
         other => RedrawEvent::Unhandled(other.to_string()),
     })
 }
@@ -532,6 +534,7 @@ impl RedrawEvent {
             RedrawEvent::MsgSetPos { .. } => "msg_set_pos",
             RedrawEvent::Flush => "flush",
             RedrawEvent::Restart(_) => "restart",
+            RedrawEvent::Connect(_) => "connect",
             RedrawEvent::Bell => "bell",
             RedrawEvent::Unhandled(name) => name,
         }
@@ -560,6 +563,19 @@ mod tests {
             out,
             [RedrawEvent::Restart("/run/user/1000/nvim.1.0".into())]
         );
+    }
+
+    #[test]
+    fn parses_connect() {
+        let mut out = Vec::new();
+        parse_redraw(
+            vec![Value::Array(vec![
+                v("connect"),
+                Value::Array(vec![v("/tmp/other.sock")]),
+            ])],
+            &mut out,
+        );
+        assert_eq!(out, [RedrawEvent::Connect("/tmp/other.sock".into())]);
     }
 
     #[test]

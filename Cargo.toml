@@ -54,3 +54,6 @@ core-graphics = "0.23"
 core-text = "20.1"
 # Images copied from Preview or Safari are often TIFF only.
 image = { version = "0.25.10", default-features = false, features = ["tiff"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

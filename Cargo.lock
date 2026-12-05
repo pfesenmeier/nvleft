@@ -1443,6 +1443,7 @@ dependencies = [
  "cosmic-text",
  "env_logger",
  "image",
+ "libc",
  "log",
  "nvim-rs",
  "objc2 0.5.3",

@@ -20,7 +20,7 @@ end
 local function patch(m)
   m.size = size
   m.write = function(data)
-    vim.rpcnotify(chan, 'nvright_kitty', 'data', data)
+    pcall(vim.rpcnotify, chan, 'nvright_kitty', 'data', data)
   end
   m._terminal = { terminal = 'nvright', version = '' }
 end
@@ -68,4 +68,4 @@ end
 hook('snacks.image.terminal', patch)
 hook('snacks.image.convert', patch_convert)
 
-vim.rpcnotify(chan, 'nvright_kitty', 'distro', distro)
+pcall(vim.rpcnotify, chan, 'nvright_kitty', 'distro', distro)
