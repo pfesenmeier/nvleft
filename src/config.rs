@@ -34,8 +34,40 @@ pub struct Config {
     pub preview_font: Option<String>,
     pub preview_font_size: Option<f32>,
     pub option_as_alt: OptionAsAlt,
+    pub ime: Ime,
+    pub system_background: bool,
+    pub wait: bool,
     pub nvim: NvimLaunch,
     pub file: Option<std::path::PathBuf>,
+}
+
+// When the window lets an input method compose text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ime {
+    Insert,
+    Always,
+    Never,
+}
+
+impl Ime {
+    pub const NAMES: &[&str] = &["insert", "always", "never"];
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "insert" => Self::Insert,
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +79,8 @@ pub struct NvimLaunch {
     pub shell: Option<String>,
     pub no_wsl: bool,
     pub args: Vec<String>,
+    // More Vim script for the --cmd that sets up the GUI.
+    pub setup: Option<String>,
 }
 
 impl Default for NvimLaunch {
@@ -59,6 +93,7 @@ impl Default for NvimLaunch {
             shell: None,
             no_wsl: false,
             args: Vec::new(),
+            setup: None,
         }
     }
 }
@@ -96,6 +131,9 @@ impl Default for Config {
             preview_font: None,
             preview_font_size: None,
             option_as_alt: OptionAsAlt::Both,
+            ime: Ime::Insert,
+            system_background: false,
+            wait: false,
             nvim: NvimLaunch::default(),
             file: None,
         }
@@ -135,6 +173,14 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --preview-width <0.2-0.8>  width of the markdown preview panel (default: 0.45)
   --preview-font <family>    font of the preview (default: Segoe UI, Helvetica Neue on macOS)
   --preview-font-size <points> text size of the preview (default: the editor's)
+  --ime <when>            insert | always | never: when an input method (Japanese,
+                          Chinese, Korean, dead keys) composes text. insert = in
+                          Insert, Replace and terminal mode and on the command line
+                          (default: insert)
+  --system-background     set 'background' to the system's light or dark mode,
+                          and follow it (g:nvright_appearance is always set)
+  --wait, -f              macOS: stay in the foreground until the window closes,
+                          for $EDITOR (default: return to the shell at once)
   --option-as-alt <keys>  macOS: both | left | right | none, which Option keys are Alt
                           in mappings, the others type characters like é (default: both)
 
@@ -235,9 +281,9 @@ impl Config {
                 "--config" => {
                     args.next();
                 }
-                "--latency" | "--no-wsl" | "--blur" | "--hidden" => {
-                    self.set_flag(&arg[2..], true)?
-                }
+                "--latency" | "--no-wsl" | "--blur" | "--hidden" | "--system-background"
+                | "--wait" => self.set_flag(&arg[2..], true)?,
+                "-f" => self.wait = true,
                 "--no-multigrid" => self.multigrid = false,
                 "--no-floating-shadow" => self.floating_shadow = false,
                 "--no-ui-img" => self.ui_img = false,
@@ -268,6 +314,8 @@ impl Config {
             "multicursor" => self.multicursor = on,
             "blur" => self.blur = on,
             "hidden" => self.hidden = on,
+            "system-background" => self.system_background = on,
+            "wait" => self.wait = on,
             _ => bail!("unknown or non-boolean option: {key}"),
         }
         Ok(())
@@ -275,7 +323,7 @@ impl Config {
 
     pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
-            "floating-shadow" | "multigrid" | "blur" => {
+            "floating-shadow" | "multigrid" | "blur" | "system-background" => {
                 let on = match value {
                     "true" | "on" | "yes" | "1" => true,
                     "false" | "off" | "no" | "0" => false,
@@ -326,6 +374,8 @@ impl Config {
             "preview-font" => opt(&self.preview_font),
             "preview-font-size" => num(self.preview_font_size),
             "option-as-alt" => self.option_as_alt.name().into(),
+            "ime" => self.ime.name().into(),
+            "system-background" => self.system_background.to_string(),
             "shell" => opt(&self.nvim.shell),
             "nvim" => self.nvim.nvim.clone(),
             _ => return None,
@@ -362,6 +412,8 @@ impl Config {
             "preview-font" => self.preview_font = d.preview_font,
             "preview-font-size" => self.preview_font_size = d.preview_font_size,
             "option-as-alt" => self.option_as_alt = d.option_as_alt,
+            "ime" => self.ime = d.ime,
+            "system-background" => self.system_background = d.system_background,
             "shell" => self.nvim.shell = d.nvim.shell,
             "nvim" => self.nvim.nvim = d.nvim.nvim,
             _ => {}
@@ -448,6 +500,10 @@ impl Config {
                         .filter(|s: &f32| *s > 0.0)
                         .with_context(|| format!("invalid size: {value}"))?,
                 )
+            }
+            "ime" => {
+                self.ime = Ime::parse(value)
+                    .with_context(|| format!("invalid ime: {value} (insert, always, never)"))?
             }
             "option-as-alt" => {
                 self.option_as_alt = OptionAsAlt::parse(value).with_context(|| {

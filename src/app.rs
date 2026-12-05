@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -83,6 +83,9 @@ pub struct App {
     nvim: UnboundedSender<NvimCommand>,
     requested_grid: Option<(u64, u64)>,
     mods: Mods,
+    ime_allowed: bool,
+    appearance: Option<winit::window::Theme>,
+    ime_area: Option<[f32; 4]>,
     mouse: (f64, f64),
     pointer_on_link: bool,
     link_click: bool,
@@ -185,6 +188,9 @@ impl App {
             nvim,
             requested_grid: None,
             mods: Mods::default(),
+            ime_allowed: false,
+            appearance: crate::appearance::system(),
+            ime_area: None,
             mouse: (0.0, 0.0),
             pointer_on_link: false,
             link_click: false,
@@ -459,6 +465,8 @@ impl App {
                 self.refresh_preview();
             }
             "preview-font" | "preview-font-size" => self.refresh_preview(),
+            "ime" => self.update_ime(),
+            "system-background" => self.send_appearance(),
             #[cfg(target_os = "macos")]
             "option-as-alt" => {
                 use winit::platform::macos::WindowExtMacOS;
@@ -671,6 +679,98 @@ impl App {
         true
     }
 
+    // Lets the input method compose where Neovim takes text, per the `ime` setting.
+    fn update_ime(&mut self) {
+        let wanted = match self.config.ime {
+            crate::config::Ime::Always => true,
+            crate::config::Ime::Never => false,
+            crate::config::Ime::Insert => self.state.takes_text(),
+        };
+        if wanted == self.ime_allowed {
+            return;
+        }
+        self.ime_allowed = wanted;
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(wanted);
+            self.ime_area = None;
+        }
+        if !wanted && self.state.preedit.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    fn on_ime(&mut self, ime: Ime) {
+        match ime {
+            Ime::Preedit(text, caret) => {
+                let preedit = (!text.is_empty()).then(|| crate::editor::Preedit {
+                    caret: caret.map(|(start, _)| start),
+                    text,
+                });
+                if preedit != self.state.preedit {
+                    self.state.preedit = preedit;
+                    self.request_redraw();
+                }
+            }
+            Ime::Commit(text) => {
+                self.state.preedit = None;
+                if !text.is_empty() {
+                    let keys = input::escape_text(&text);
+                    if let Some(latency) = &mut self.latency {
+                        latency.input("ime", &keys);
+                    }
+                    self.hide_pointer();
+                    self.key_sent = Some(Instant::now());
+                    self.send(NvimCommand::Input(keys));
+                }
+                self.request_redraw();
+            }
+            Ime::Enabled => {}
+            Ime::Disabled => {
+                if self.state.preedit.take().is_some() {
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    // Puts the input method's candidate window under the cursor.
+    fn place_ime(&mut self) {
+        if !self.ime_allowed {
+            return;
+        }
+        let (Some(window), Some(renderer)) = (&self.window, &self.renderer) else {
+            return;
+        };
+        let Some(cell) = renderer.cursor_cell() else {
+            return;
+        };
+        if self.ime_area == Some(cell) {
+            return;
+        }
+        self.ime_area = Some(cell);
+        let [x, y, w, h] = cell;
+        window.set_ime_cursor_area(
+            PhysicalPosition::new(x as f64, y as f64),
+            PhysicalSize::new(w as f64, h as f64),
+        );
+    }
+
+    fn send_appearance(&mut self) {
+        if let Some(theme) = self.appearance {
+            let args = vec![
+                crate::appearance::name(theme).into(),
+                self.config.system_background.into(),
+            ];
+            self.send(NvimCommand::Lua(crate::appearance::CHANGED.into(), args));
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn open_path(&mut self, path: &std::path::Path, split: bool) {
         let dir = path.is_dir();
         let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
@@ -794,7 +894,9 @@ impl App {
     fn on_redraw(&mut self, batch: Vec<RedrawEvent>) {
         self.key_sent = None;
         self.log_batch(&batch);
-        if !self.state.apply(&batch) {
+        let applied = self.state.apply(&batch);
+        self.update_ime();
+        if !applied {
             return;
         }
         if log::log_enabled!(log::Level::Debug) {
@@ -1285,6 +1387,10 @@ impl ApplicationHandler<UserEvent> for App {
                     log::debug!(target: "nvright::keys", "  (synthetic event, ignored)");
                     return;
                 }
+                // Keys the input method is composing with are its own.
+                if self.state.preedit.is_some() {
+                    return;
+                }
                 if self.shortcut(key) {
                     return;
                 }
@@ -1316,6 +1422,17 @@ impl ApplicationHandler<UserEvent> for App {
                 if *gained && let Some(window) = &self.window {
                     window.request_redraw();
                 }
+                return;
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                if self.appearance != Some(*theme) {
+                    self.appearance = Some(*theme);
+                    self.send_appearance();
+                }
+                return;
+            }
+            WindowEvent::Ime(ime) => {
+                self.on_ime(ime.clone());
                 return;
             }
             WindowEvent::PinchGesture { delta, .. } => {
@@ -1393,6 +1510,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(err) => return self.fail(event_loop, err),
                 }
                 self.show_when_ready(presented);
+                self.place_ime();
             }
             _ => {}
         }

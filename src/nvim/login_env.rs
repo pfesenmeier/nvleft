@@ -41,10 +41,28 @@ pub fn get() -> &'static [(String, String)] {
     })
 }
 
+// Set on nvright processes started by nvright, which already have the right environment.
+pub const CHILD: &str = "NVRIGHT_CHILD";
+
+static IS_CHILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Reads and removes the CHILD variable, so Neovim and its terminals don't
+// inherit it. Call first thing in main, while there is a single thread.
+pub fn take_child_flag() -> bool {
+    let child = std::env::var_os(CHILD).is_some();
+    if child {
+        // SAFETY: no other thread is running yet.
+        unsafe { std::env::remove_var(CHILD) };
+    }
+    IS_CHILD.store(child, std::sync::atomic::Ordering::Relaxed);
+    child
+}
+
 // Only on macOS, when launchd started us (the Finder, the Dock, `open`).
 fn needed() -> bool {
     #[cfg(target_os = "macos")]
-    return std::os::unix::process::parent_id() == 1;
+    return std::os::unix::process::parent_id() == 1
+        && !IS_CHILD.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(target_os = "macos"))]
     false
 }

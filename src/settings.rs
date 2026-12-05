@@ -54,6 +54,18 @@ pub const OPTIONS: &[Opt] = &[
     opt("preview-font", Kind::Font, true, "markdown preview font"),
     opt("preview-font-size", Kind::Number, true, "points, empty = the editor's"),
     opt(
+        "ime",
+        Kind::Choice(crate::config::Ime::NAMES),
+        true,
+        "when an input method composes: insert, always, never",
+    ),
+    opt(
+        "system-background",
+        Kind::Bool,
+        true,
+        "'background' follows the system's light/dark mode",
+    ),
+    opt(
         "option-as-alt",
         Kind::Choice(crate::input::OptionAsAlt::NAMES),
         true,

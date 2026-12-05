@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds nvright.app on macOS. With --install, copies it to ~/Applications.
+# Builds nvright.app on macOS. With --install, copies it to ~/Applications and
+# puts an `nvright` command in ~/.local/bin (or $NVRIGHT_BIN).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -93,7 +94,16 @@ if $install; then
     # Register the document types and the nvright:// scheme with Launch Services.
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
         -f ~/Applications/nvright.app
-    echo "installed ~/Applications/nvright.app" >&2
+    # A script, not a symlink, so macOS finds the app bundle from the real path.
+    bin=${NVRIGHT_BIN:-$HOME/.local/bin}
+    mkdir -p "$bin"
+    printf '#!/bin/sh\nexec "$HOME/Applications/nvright.app/Contents/MacOS/nvright" "$@"\n' > "$bin/nvright"
+    chmod +x "$bin/nvright"
+    echo "installed ~/Applications/nvright.app and $bin/nvright" >&2
+    case ":$PATH:" in
+        *":$bin:"*) ;;
+        *) echo "note: $bin is not on your PATH" >&2 ;;
+    esac
 else
     echo "built $app" >&2
 fi

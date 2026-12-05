@@ -177,12 +177,40 @@ Differences from Windows:
   a line, the URL format of TextMate and MacVim (the file URL's own escapes
   are escaped again, `%2520` for a space). Tools that link to an editor, like
   error pages or stack traces, can use it. `url` can also be a plain path.
+- `scripts/build-mac.sh --install` also puts an `nvright` command in
+  `~/.local/bin` (`NVRIGHT_BIN=... ` for another folder). From a terminal it
+  opens the window and gives the shell back at once, like `open`. With
+  `--wait` (or `-f`) it stays until the window closes, for
+  `export EDITOR="nvright --wait"` and `git commit`.
 - Both Option keys are Alt, so `<A-j>` mappings work. With
   `option-as-alt = "left"` the right Option key types characters like é again
   (`right` and `none` work too).
 - `opacity` and `blur` work, the blur is the system's.
 
-Not there yet: IME, recent files in the Dock menu, `nvright` on the `PATH`.
+Not there yet: recent files in the Dock menu, text rendered by Core Text.
+
+### Input methods and light/dark mode
+
+These work on Windows too.
+
+- Input methods (Japanese, Chinese, Korean, and dead keys like Option+E then
+  E for é on a Mac) compose at the cursor: the text being composed is drawn
+  underlined over it, the candidate window opens under it, and Neovim gets
+  the finished text. By default (`ime = "insert"`) they are on only in Insert
+  and Replace mode, on the command line and in terminal mode, so a Japanese
+  input source doesn't eat `j` in Normal mode. `ime = "always"` or `"never"`
+  change that.
+- `g:nvright_appearance` is `'light'` or `'dark'`, the system's mode, set
+  before your config runs. When the mode changes, nvright updates it and fires
+  `User NvrightAppearance`. With `system-background = true` it also sets
+  `'background'`, which reloads your colorscheme in its light or dark variant:
+
+  ```lua
+  vim.api.nvim_create_autocmd('User', {
+    pattern = 'NvrightAppearance',
+    callback = function(ev) vim.cmd.colorscheme(ev.data.appearance == 'dark' and 'tokyonight' or 'dayfox') end,
+  })
+  ```
 
 ## Usage
 

@@ -48,7 +48,10 @@ fn nvim_args(cmd: &mut Command, launch: &NvimLaunch, through_shell: bool) {
     } else {
         cmd.arg("--embed");
     }
-    cmd.args(["--cmd", GUI_SETUP]);
+    match &launch.setup {
+        Some(setup) => cmd.args(["--cmd", &format!("{GUI_SETUP} | {setup}")]),
+        None => cmd.args(["--cmd", GUI_SETUP]),
+    };
     if cfg!(target_os = "macos") {
         cmd.args(["--cmd", MAC_KEYS]);
     }

@@ -26,6 +26,8 @@ resvg = { version = "0.47.0", default-features = false, features = ["text"] }
 rmpv = "1.3.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "sync", "macros"] }
 toml = "0.9"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.3"
 wgpu = "30.0.1"
 winit = "0.30.13"
 

@@ -42,6 +42,10 @@ pub fn spawn(distro: &str) {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
+    // Opened from the Finder, this process has launchd's bare environment:
+    // give the new window the login shell's.
+    cmd.envs(crate::nvim::login_env().iter().cloned())
+        .env(crate::nvim::CHILD_ENV, "1");
     if !distro.is_empty() {
         cmd.args(["--distro", distro, "--cwd", "~"]);
     }

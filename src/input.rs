@@ -160,7 +160,7 @@ fn character(key_char: char, text: Option<&str>, mods: Mods) -> String {
     format!("<{prefix}{name}>")
 }
 
-fn escape_text(text: &str) -> String {
+pub fn escape_text(text: &str) -> String {
     text.replace('<', "<lt>")
 }
 

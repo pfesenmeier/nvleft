@@ -72,7 +72,8 @@ pub fn install(proxy: EventLoopProxy<UserEvent>) {
             app.setDelegate(Some(&delegate));
         }
     }
-    // Edit menus get Emoji & Symbols and Dictation, which need an input method nvright lacks.
+    // Edit menus get Emoji & Symbols and Dictation. They insert text without
+    // composing it first, which winit drops, so they would do nothing.
     let defaults = unsafe { NSUserDefaults::standardUserDefaults() };
     for key in [
         ns_string!("NSDisabledCharacterPaletteMenuItem"),

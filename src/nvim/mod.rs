@@ -4,7 +4,9 @@ mod login_env;
 pub mod redraw;
 mod session;
 
-pub use login_env::prefetch as prefetch_login_env;
+pub use login_env::{
+    CHILD as CHILD_ENV, get as login_env, prefetch as prefetch_login_env, take_child_flag,
+};
 pub use session::{LuaFeatures, run};
 
 #[derive(Debug, Clone, PartialEq)]

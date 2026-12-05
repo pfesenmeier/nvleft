@@ -1439,6 +1439,8 @@ dependencies = [
  "rmpv",
  "tokio",
  "toml",
+ "unicode-segmentation",
+ "unicode-width",
  "wgpu",
  "windows",
  "winit",
