@@ -9,7 +9,7 @@ mod pipeline;
 pub mod raster;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use winit::window::Window;
 
 use crate::config::Config;
 use crate::editor::{Cell, CellText, EditorState, GridChange, Layer, MAIN_GRID, Row};
-use crate::images::ImageStore;
+use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
 use crate::nvim::redraw::GridId;
@@ -113,13 +113,18 @@ struct PreviewPaint {
     rects: Vec<Instance>,
     glyphs: Vec<Instance>,
     quads: Vec<(String, ImageQuad)>,
-    textures: HashMap<String, (ImageTexture, Instant)>,
-    epoch: u64,
-    uploaded: Vec<String>,
-    wanted: Vec<String>,
+    // Uploaded preview pictures, by the address of the store's fit, and when
+    // they were last drawn.
+    textures: HashMap<usize, PreviewTexture>,
     rect_range: std::ops::Range<u32>,
     glyph_range: std::ops::Range<u32>,
     panel: Option<[u32; 4]>,
+}
+
+struct PreviewTexture {
+    image: Weak<Fitted>,
+    texture: ImageTexture,
+    used: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -518,7 +523,7 @@ impl Renderer {
             self.cursor_pipeline
                 .upload(&self.gpu.queue, corners, rgb, screen);
         }
-        let image_textures = self.upload_preview_images(preview, screen, acquired);
+        let image_textures = self.upload_preview_images(images, screen, acquired);
 
         let view = frame
             .texture
@@ -597,7 +602,7 @@ impl Renderer {
                 self.pipeline.draw(&mut pass, &[rects], size);
                 let textures: Vec<&ImageTexture> = image_textures
                     .iter()
-                    .filter_map(|url| self.preview.textures.get(url).map(|(t, _)| t))
+                    .filter_map(|id| self.preview.textures.get(id).map(|t| &t.texture))
                     .collect();
                 self.images.draw(&mut pass, &textures, panel);
                 let glyphs = Segment {
@@ -1445,45 +1450,59 @@ impl Renderer {
         p.panel = panel.map(|[x, y, w, h]| scissor(x, y, w, h));
     }
 
+    // Uploads the preview's visible pictures and the wallpaper, and returns
+    // the textures of the preview's quads, in order.
     fn upload_preview_images(
         &mut self,
-        preview: &Preview,
+        images: &ImageStore,
         screen: [f32; 2],
         now: Instant,
-    ) -> Vec<String> {
+    ) -> Vec<usize> {
         const KEEP: Duration = Duration::from_secs(2);
         let p = &mut self.preview;
-        if p.epoch != preview.image_epoch {
-            p.textures.clear();
-            p.epoch = preview.image_epoch;
-        }
-        let visible: std::collections::HashSet<&str> =
-            p.quads.iter().map(|(url, _)| url.as_str()).collect();
-        p.textures.retain(|url, (_, used)| {
-            visible.contains(url.as_str()) || now.saturating_duration_since(*used) < KEEP
-        });
-        let mut urls = Vec::new();
+        let mut ids = Vec::new();
         let mut quads = Vec::new();
         for (url, quad) in &p.quads {
-            if let Some((_, used)) = p.textures.get_mut(url) {
-                *used = now;
-            } else if let Some(data) = preview.images.get(url) {
-                let texture = self.images.create_texture(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    data.width,
-                    data.height,
-                    &data.rgba,
-                );
-                p.textures.insert(url.clone(), (texture, now));
-                p.uploaded.push(url.clone());
-            } else {
-                p.wanted.push(url.clone());
+            let (w, h) = (quad.size[0].round() as u32, quad.size[1].round() as u32);
+            let Some((image, exact)) = images.preview(url, w, h) else {
                 continue;
+            };
+            let id = Arc::as_ptr(&image) as usize;
+            match p.textures.get_mut(&id) {
+                Some(t) => t.used = now,
+                None => {
+                    let texture = self.images.create_texture(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        image.width,
+                        image.height,
+                        &image.rgba,
+                    );
+                    p.textures.insert(
+                        id,
+                        PreviewTexture {
+                            image: Arc::downgrade(&image),
+                            texture,
+                            used: now,
+                        },
+                    );
+                }
             }
-            urls.push(url.clone());
-            quads.push(*quad);
+            ids.push(id);
+            // A stale fit is stretched over the whole box.
+            quads.push(if exact {
+                ImageQuad {
+                    pos: [quad.pos[0] + image.x as f32, quad.pos[1] + image.y as f32],
+                    size: [image.width as f32, image.height as f32],
+                    alpha: quad.alpha,
+                }
+            } else {
+                *quad
+            });
         }
+        p.textures.retain(|_, t| {
+            t.image.strong_count() > 0 && now.saturating_duration_since(t.used) < KEEP
+        });
         if let Some(wp) = &mut self.wallpaper {
             let s = crate::wallpaper::cover_scale(wp.size, (screen[0] as u32, screen[1] as u32));
             let size = [wp.size.0 as f32 * s, wp.size.1 as f32 * s];
@@ -1502,17 +1521,7 @@ impl Renderer {
         }
         self.images
             .upload(&self.gpu.device, &self.gpu.queue, &quads, screen);
-        urls
-    }
-
-    pub fn take_uploaded(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.preview.uploaded)
-    }
-
-    pub fn take_wanted(&mut self) -> Vec<String> {
-        let mut wanted = std::mem::take(&mut self.preview.wanted);
-        wanted.dedup();
-        wanted
+        ids
     }
 
     fn backdrop_level(&mut self, active: bool, now: Instant) -> (f32, bool) {

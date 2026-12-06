@@ -16,15 +16,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::clipboard::Clip;
 use crate::config::Config;
 use crate::editor::{EditorState, MAIN_GRID};
-use crate::images::{FitKey, Fitted, ImageStore};
+use crate::images::{Done, ImageStore};
 use crate::input::{self, Mods};
+use crate::kitty::Source;
 use crate::latency::Latency;
 use crate::links::Link;
 use crate::nvim::redraw::RedrawEvent;
 use crate::nvim::{NvimCommand, NvimEvent};
 use crate::pointer::{self, Intent, Pointer};
 use crate::preview::layout::Params;
-use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
+use crate::preview::{ImageSource, LinkTarget, Preview, PreviewEvent, PreviewMsg};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
 use crate::settings::{Effect, SettingsRequest};
@@ -45,7 +46,7 @@ pub enum UserEvent {
     #[cfg_attr(not(windows), allow(dead_code))]
     Snapshot(u64),
     PreviewMsg(PreviewMsg),
-    ImageFitted(FitKey, Arc<Fitted>),
+    Images(Done),
     JumpListRemoved(Vec<String>),
     Wallpaper(Result<image::RgbaImage, String>),
     Settings(SettingsRequest, tokio::sync::oneshot::Sender<rmpv::Value>),
@@ -148,8 +149,8 @@ impl App {
             let _ = preview_proxy.send_event(UserEvent::PreviewMsg(msg));
         }));
         let images_proxy = proxy.clone();
-        let images = ImageStore::spawn(move |key, image| {
-            let _ = images_proxy.send_event(UserEvent::ImageFitted(key, image));
+        let images = ImageStore::spawn(move |done| {
+            let _ = images_proxy.send_event(UserEvent::Images(done));
         });
         let jump_proxy = proxy.clone();
         let vsync = VSync::new(proxy)
@@ -517,7 +518,7 @@ impl App {
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
             theme: self.preview.theme(defaults.fg, defaults.bg),
-            images: Default::default(),
+            images: self.images.preview_sizes(),
         };
         self.preview.request_layout(params, || renderer.font_db());
     }
@@ -619,7 +620,12 @@ impl App {
     }
 
     fn on_preview(&mut self, event: PreviewEvent) {
-        if self.preview.apply(event) {
+        let epoch = self.preview.image_epoch;
+        let toggled = self.preview.apply(event);
+        if epoch != self.preview.image_epoch || !self.preview.open {
+            self.images.clear_preview();
+        }
+        if toggled {
             let fraction = if self.preview.open {
                 self.config.preview_width
             } else {
@@ -639,26 +645,51 @@ impl App {
     fn on_preview_msg(&mut self, msg: PreviewMsg) {
         match msg {
             PreviewMsg::Laid(generation, doc) => {
-                let max_width = self
-                    .renderer
-                    .as_ref()
-                    .and_then(Renderer::panel_rect)
-                    .map_or(0, |[_, _, w, _]| w as u32);
-                let scale = self
-                    .renderer
-                    .as_ref()
-                    .map_or(1.0, |r| r.scale() as f32 * self.zoom);
-                if !self.preview.laid(generation, doc, max_width, scale) {
+                let missing = doc.missing_images.clone();
+                if !self.preview.laid(generation, doc) {
                     return;
                 }
+                self.load_preview_images(missing);
             }
-            PreviewMsg::Image(url, result) => {
-                self.preview.image_loaded(url, result);
-                self.refresh_preview();
+            PreviewMsg::Downloaded { epoch, url, bytes } => {
+                if epoch != self.preview.image_epoch {
+                    return;
+                }
+                match bytes {
+                    Ok(bytes) => self.images.load_preview(&url, Source::Data(bytes)),
+                    Err(err) => {
+                        log::warn!("preview: image {url} not downloaded: {err}");
+                        self.images.fail_preview(&url);
+                        self.refresh_preview();
+                    }
+                }
             }
         }
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    // Starts loading the document's images that the store does not have yet.
+    fn load_preview_images(&mut self, urls: Vec<String>) {
+        self.images.set_fonts(|| self.preview.svg_fonts());
+        let mut failed = false;
+        for url in urls {
+            if !self.images.want_preview(&url) {
+                continue;
+            }
+            match self.preview.image_source(&url) {
+                Some(ImageSource::File(path)) => self.images.load_preview(&url, Source::File(path)),
+                Some(ImageSource::Web(web)) => self.preview.download(url, web),
+                None => {
+                    log::info!("preview: unsupported image: {url}");
+                    self.images.fail_preview(&url);
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.refresh_preview();
         }
     }
 
@@ -1314,11 +1345,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => {
                 let result = renderer.render(&mut self.state, &self.images, &self.preview);
                 self.animating = renderer.animating();
-                self.preview.uploaded(renderer.take_uploaded());
-                let wanted = renderer.take_wanted();
-                if !wanted.is_empty() {
-                    self.preview.reload(wanted);
-                }
+                self.images.end_frame();
                 let busy = self.animating || self.hidden_since.is_some();
                 match &self.vsync {
                     Some(vsync) => vsync.set_active(busy),
@@ -1390,8 +1417,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_grid_size();
             }
             UserEvent::Nvim(event) => self.on_nvim(event),
-            UserEvent::ImageFitted(key, image) => {
-                if self.images.fitted(key, image) {
+            UserEvent::Images(done) => {
+                let loaded = matches!(done, Done::Loaded(..));
+                if self.images.done(done) {
+                    if loaded {
+                        self.refresh_preview();
+                    }
                     self.request_redraw();
                 }
             }
