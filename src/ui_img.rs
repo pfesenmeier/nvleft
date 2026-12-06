@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use rmpv::Value;
 
 // A backend for Neovim 0.13's vim.ui.img.
@@ -87,10 +85,6 @@ fn parse_opts(v: Option<Value>) -> Opts {
     opts
 }
 
-pub fn image_key(id: u32) -> u32 {
-    0xff00_0000 | (id & 0x00ff_ffff)
-}
-
 pub fn natural_size(data: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
@@ -101,7 +95,7 @@ pub fn natural_size(data: &[u8]) -> Option<(u32, u32)> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct UiImage {
-    pub key: u32,
+    pub serial: crate::images::Serial,
     pub opts: Opts,
     pub natural: Option<(u32, u32)>,
 }
@@ -130,8 +124,6 @@ impl UiImage {
         (w > 0 && h > 0).then_some((w, h))
     }
 }
-
-pub type UiImages = BTreeMap<u32, UiImage>;
 
 #[cfg(test)]
 mod tests {
@@ -190,7 +182,7 @@ mod tests {
     #[test]
     fn box_sizes() {
         let img = |width, height| UiImage {
-            key: 0,
+            serial: 0,
             opts: Opts {
                 width,
                 height,

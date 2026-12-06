@@ -21,7 +21,7 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | 0 | Bug: `:Nvright set ui-img` / `multicursor` | — | fixed by 2 |
 | 1 | One module per nvim-side extension | Strong | done |
 | 2 | One option registry | Strong (top pick) | done |
-| 3 | One image residency module | Strong | not started |
+| 3 | One image residency module | Strong | done (grid images; preview textures not yet) |
 | 4 | Pointer routing out of App | Strong | not started |
 | 5 | Frame plan separate from GPU submission | Worth exploring | not started |
 | 6 | Server lifecycle behind a port | Worth exploring | not started |
@@ -112,6 +112,16 @@ Quick fix: add the two keys to the list. The fix that stops this class of bug is
 
 None of these need a GPU.
 
+**Outcome:** `src/images.rs` holds `ImageStore`, which owns grid images, meaning kitty graphics and `vim.ui.img`, from the notification until they are forgotten. That covers the kitty protocol state and placements, the ui.img images, decoding and fitting through a worker port, and the fitted pictures. App gives it events (`on_kitty`, `on_ui_img`, `fitted` from the worker, `reset` on reattach) and asks for a redraw when it says so. App no longer forgets anything by hand.
+- The worker port is a `Fn(Job)` closure. `ImageStore::spawn` adapts it to the worker thread, and the tests record the jobs instead.
+- Each load gets a fresh `Serial`, so a fit that arrives after its picture was replaced or deleted matches nothing and is dropped. `ui_img::image_key`, which shared the kitty id space, is gone.
+- The renderer reads the store through `&ImageStore`: `kitty(id, placement, cell)` for placeholder cells and `ui(cell)` for ui.img pictures. A lookup that misses requests the fit itself, once, so the `take_missing_images` → `kitty.fit` → `add_image` pull loop is gone, along with `kitty_images`, `forget_images` and `images_moved`.
+- `revision()` replaces the calls that cleared the row cache. The renderer clears its rows when the revision changes. Moving a ui.img picture doesn't change the revision, because those pictures are not drawn in rows.
+- The atlas keys pictures by `Weak<Fitted>`, so a picture the store drops is evicted on the next revision change (`drop_dead_images`), with no forget call.
+- `kitty::Kitty` is now only the protocol. `feed` returns the loads it found, and decoding and fitting moved to `images.rs`.
+- Tests are in `images::tests`: fitting is requested once; a forgotten image is never drawn, and its late fit is dropped; the atlas lets go of forgotten pictures; moving a ui.img picture keeps its fit; reattaching drops everything. `kitty::tests::transmissions_become_loads` covers the protocol side.
+- Not done: preview textures still use their own pull protocol (`take_wanted` / `take_uploaded`). Their decoded data is owned by `Preview` and their textures by the renderer's image pipeline, not by the atlas. Folding them into the store is a separate step.
+
 ## 4. Pointer routing out of App (Strong)
 
 **Files:** `app.rs`
@@ -197,6 +207,7 @@ There is no `GLOSSARY.md` yet. These terms come from the code; promote them when
 - **preview / panel**: the markdown preview pane on the right.
 - **kitty graphics**: snacks.image pictures sent through the kitty protocol and fitted to cell boxes (`FitKey`, `Fitted`).
 - **ui.img**: images from Neovim 0.13's `vim.ui.img`.
+- **image store / serial / fit**: `ImageStore` owns grid images. A *serial* names one loaded picture. A *fit* is that picture scaled to a box of pixels (`FitKey` = serial, width, height).
 - **wallpaper**: the background image under the text.
 - **jump list / recent**: recent files in the OS jump list or Dock.
 - **extension**: an entry in `nvim::ext::ALL`, nvim-side Lua plus the decoding of what it sends.

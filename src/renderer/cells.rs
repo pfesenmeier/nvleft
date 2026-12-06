@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use super::atlas::{Atlas, AtlasFull};
 use super::font::{CellMetrics, FontStyle, Fonts};
 use super::pipeline::{
@@ -9,7 +6,8 @@ use super::pipeline::{
 };
 use super::raster::{Coverage, Rasterizer};
 use crate::editor::{CellText, HlTable, Row, TextInterner};
-use crate::kitty::{FitKey, Fitted, Placeholder, Placements};
+use crate::images::ImageStore;
+use crate::kitty::Placeholder;
 
 #[derive(Debug, Default, Clone)]
 pub struct RowInstances {
@@ -23,7 +21,6 @@ pub struct RowBuilder {
     seg_text: String,
     seg_map: Vec<(u32, u16)>,
     prev_image: Option<(u32, u16, u16, usize)>,
-    pub missing: Vec<FitKey>,
 }
 
 pub struct RowContext<'a> {
@@ -32,8 +29,7 @@ pub struct RowContext<'a> {
     pub metrics: CellMetrics,
     pub queue: &'a wgpu::Queue,
     pub paint_default_bg: bool,
-    pub placements: &'a Placements,
-    pub images: &'a HashMap<FitKey, Option<Arc<Fitted>>>,
+    pub images: &'a ImageStore,
 }
 
 fn font_style(hl: &HlTable, id: u32) -> FontStyle {
@@ -66,23 +62,12 @@ impl RowBuilder {
         let icol = p.col.or(prev.map(|p| p.2 + 1)).unwrap_or(0);
         self.prev_image = Some((id, row, icol, col));
 
-        let Some((cols, rows)) = ctx.placements.get(id, attr.special.unwrap_or(0)) else {
-            return Ok(());
-        };
         let m = ctx.metrics;
-        let key = (
-            id,
-            cols as u32 * m.width as u32,
-            rows as u32 * m.height as u32,
-        );
-        let Some(entry) = ctx.images.get(&key) else {
-            self.missing.push(key);
+        let cell = (m.width as u32, m.height as u32);
+        let Some(image) = ctx.images.kitty(id, attr.special.unwrap_or(0), cell) else {
             return Ok(());
         };
-        let Some(image) = entry else {
-            return Ok(());
-        };
-        let ag = atlas.get_image(key, image, ctx.queue)?;
+        let ag = atlas.get_image(&image, ctx.queue)?;
         let (cx, cy) = (icol as f32 * m.width, row as f32 * m.height);
         let (ix, iy) = (image.x as f32, image.y as f32);
         let x0 = cx.max(ix);
