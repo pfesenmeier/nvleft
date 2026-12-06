@@ -172,7 +172,8 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --blur                  blur what's behind the window (Windows 11 acrylic or macOS, needs opacity < 1)
   --background-image <path>  image under the text, scaled to cover the window
   --background-image-opacity <0-1>  how much of it shows through the background (default: 0.2)
-  --hidden                for automated tests: never shown or focused, no window.toml,
+  --hidden                for automated tests: never shown or focused, and nothing outside
+                          the window (no browser, badge, recent files, window.toml),
                           a posted WM_APP+0x52 (wParam = n) saves %TEMP%\\re_snap_<pid>_<n>.png
   --preview-width <0.2-0.8>  width of the markdown preview panel (default: 0.45)
   --preview-font <family>    font of the preview (default: Segoe UI, Helvetica Neue on macOS)
