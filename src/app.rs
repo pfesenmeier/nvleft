@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -14,13 +14,14 @@ use cosmic_text::FontSystem;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Config;
-use crate::editor::{EditorState, Layer, MAIN_GRID};
+use crate::editor::{EditorState, MAIN_GRID};
 use crate::input::{self, Mods};
 use crate::latency::Latency;
 use crate::links::Link;
 use crate::nvim::{NvimCommand, NvimEvent};
 use crate::nvim::redraw::RedrawEvent;
-use crate::preview::layout::{Document, Params};
+use crate::pointer::{self, Intent, Pointer};
+use crate::preview::layout::Params;
 use crate::clipboard::Clip;
 use crate::images::{FitKey, Fitted, ImageStore};
 use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
@@ -74,21 +75,10 @@ pub struct App {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     titlebar: Option<Option<u32>>,
     ime_area: Option<[f32; 4]>,
-    mouse: (f64, f64),
-    pointer_on_link: bool,
-    link_click: bool,
-    scroll_accum: (f64, f64),
-    wheel_lines: (f64, f64),
-    zoom_accum: f64,
-    dragging: Option<&'static str>,
-    drag_grid: Option<(u64, i64, i64)>,
-    bar_hover: Option<u64>,
-    bar_drag: Option<u64>,
-    bar_sent: Option<u64>,
+    pointer: Pointer,
     recent: Option<crate::jumplist::Recent>,
     jump_proxy: EventLoopProxy<UserEvent>,
     cover: (u32, u32),
-    last_mouse_cell: Option<(u64, u64)>,
     pointer_visible: bool,
     latency: Option<Latency>,
     animating: bool,
@@ -182,21 +172,10 @@ impl App {
             errors: 0,
             titlebar: None,
             ime_area: None,
-            mouse: (0.0, 0.0),
-            pointer_on_link: false,
-            link_click: false,
-            scroll_accum: (0.0, 0.0),
-            wheel_lines: (1.0, 1.0),
-            zoom_accum: 0.0,
-            dragging: None,
-            drag_grid: None,
-            bar_hover: None,
-            bar_drag: None,
-            bar_sent: None,
+            pointer: Pointer::default(),
             recent: None,
             jump_proxy,
             cover: (0, 0),
-            last_mouse_cell: None,
             pointer_visible: true,
             latency,
             animating: false,
@@ -551,26 +530,9 @@ impl App {
         self.preview.request_layout(params, || renderer.font_db());
     }
 
-    fn over_panel(&self) -> bool {
-        self.renderer
-            .as_ref()
-            .and_then(Renderer::panel_rect)
-            .is_some_and(|[x, ..]| self.mouse.0 >= x as f64)
-    }
-
-    fn preview_point(&self) -> Option<(f32, f32, Arc<Document>)> {
-        let renderer = self.renderer.as_ref()?;
-        let [px, py, pw, ph] = renderer.panel_rect()?;
-        let (x, y) = (self.mouse.0 as f32 - px, self.mouse.1 as f32 - py);
-        if x < 0.0 || y < 0.0 || x >= pw || y >= ph {
-            return None;
-        }
-        let doc = self.preview.doc.clone()?;
-        Some((x, y + renderer.preview_scroll(), doc))
-    }
-
-    fn click_preview(&mut self) {
-        let Some((x, y, doc)) = self.preview_point() else {
+    // A click at a point of the preview document.
+    fn click_preview(&mut self, x: f32, y: f32) {
+        let Some(doc) = self.preview.doc.clone() else {
             return;
         };
         let Some(url) = doc.link_at(x, y) else {
@@ -655,7 +617,7 @@ impl App {
             NvimEvent::Spawn(distro) => log::info!("hidden, not opening a window in {distro}"),
             NvimEvent::WheelLines(ver, hor) => {
                 log::debug!("mousescroll: ver {ver}, hor {hor}");
-                self.wheel_lines = (hor, ver);
+                self.pointer.set_wheel_lines(hor, ver);
             }
             NvimEvent::Badge(errors, percent) => self.on_badge(errors, percent),
             NvimEvent::Attention => self.attention(),
@@ -1072,111 +1034,79 @@ impl App {
         let _ = self.nvim.send(cmd);
     }
 
-    fn mouse_cell(&self) -> Option<(u64, u64)> {
-        let renderer = self.renderer.as_ref()?;
-        let (cell_w, cell_h) = renderer.cell_size();
-        let (cols, rows) = self.requested_grid?;
-        let col = (self.mouse.0 / cell_w as f64).max(0.0) as u64;
-        let row = (self.mouse.1 / cell_h as f64).max(0.0) as u64;
-        Some((
-            row.min(rows.saturating_sub(1)),
-            col.min(cols.saturating_sub(1)),
-        ))
-    }
-
-    fn send_mouse(&mut self, button: &'static str, action: &'static str) {
-        let Some((row, col)) = self.mouse_cell() else {
+    // Route a pointer event against the current layout and carry out what it asks.
+    fn route(&mut self, event: impl FnOnce(&mut Pointer, &pointer::Layout) -> Vec<Intent>) {
+        let Some(renderer) = &self.renderer else {
             return;
         };
-        let (row, col) = (row as i64, col as i64);
-        let (grid, row, col) = if !self.config.multigrid {
-            (0, row, col)
-        } else if let (Some(_), "drag" | "release", Some((grid, top, left))) =
-            (self.dragging, action, self.drag_grid)
-        {
-            (grid, row - top, col - left)
-        } else {
-            let Some((grid, r, c)) = self.state.grid_at(row, col) else {
-                return;
-            };
-            if action == "press" {
-                self.drag_grid = Some((grid, row - r, col - c));
+        let layout = pointer::Layout {
+            state: &self.state,
+            cell: renderer.cell_size(),
+            grid: self.requested_grid,
+            multigrid: self.config.multigrid,
+            bar_width: renderer.bar_width(),
+            panel: renderer.panel_rect().map(|rect| pointer::Panel {
+                rect,
+                scroll: renderer.preview_scroll(),
+                text_px: renderer.text_size_px(),
+                doc: self.preview.doc.as_deref(),
+            }),
+        };
+        for intent in event(&mut self.pointer, &layout) {
+            self.carry_out(intent);
+        }
+    }
+
+    fn carry_out(&mut self, intent: Intent) {
+        match intent {
+            Intent::Mouse {
+                button,
+                action,
+                modifier,
+                grid,
+                row,
+                col,
+            } => self.send(NvimCommand::Mouse {
+                button,
+                action,
+                modifier,
+                grid,
+                row,
+                col,
+            }),
+            Intent::ScrollbarTo { win, top } => self.send(NvimCommand::Lua(
+                crate::scrollbar::SCROLL_TO.into(),
+                vec![win.into(), top.into()],
+            )),
+            Intent::FollowLink { grid, link } => self.follow(grid, link),
+            Intent::PreviewClick { x, y } => self.click_preview(x, y),
+            Intent::PreviewScroll { dy, height } => {
+                let current = self.renderer.as_ref().map_or(0.0, Renderer::preview_scroll);
+                self.preview.scroll_by(current, dy, height);
+                self.request_redraw();
             }
-            (grid, r, c)
-        };
-        self.send(NvimCommand::Mouse {
-            button,
-            action,
-            modifier: self.mods.mouse(),
-            grid,
-            row: row.max(0) as u64,
-            col: col.max(0) as u64,
-        });
-    }
-
-    fn window_rect(&self, id: u64) -> Option<(f64, f64, f64)> {
-        let (cw, ch) = self.renderer.as_ref()?.cell_size();
-        let p = self.state.placements.get(&id)?;
-        let g = self.state.grids.get(&id)?;
-        Some((
-            (p.col as f64 + g.width() as f64) * cw as f64,
-            p.row as f64 * ch as f64,
-            g.height() as f64 * ch as f64,
-        ))
-    }
-
-    fn bar_at(&self) -> Option<u64> {
-        let zone = (self.renderer.as_ref()?.bar_width() * 2.0).max(10.0) as f64;
-        let (row, col) = self.mouse_cell()?;
-        let (id, _, _) = self.state.grid_at(row as i64, col as i64)?;
-        // log::debug!("bar_at: {:?} cell {row},{col} grid {id}", self.mouse);
-        let p = self.state.placements.get(&id)?;
-        if p.layer != Layer::Window || id == MAIN_GRID {
-            return None;
+            Intent::Zoom(steps) => self.set_zoom(self.zoom * ZOOM_STEP.powi(steps)),
+            Intent::BarHover(hover) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_bar_hover(hover);
+                }
+                self.request_redraw();
+            }
+            Intent::LinkCursor(on_link) => {
+                if let Some(window) = &self.window {
+                    window.set_cursor(if on_link {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+            }
+            Intent::Latency(kind, detail) => {
+                if let Some(latency) = &mut self.latency {
+                    latency.input(kind, detail);
+                }
+            }
         }
-        if !crate::scrollbar::scrollable(self.state.viewports.get(&id)?) {
-            return None;
-        }
-        let (x1, _, _) = self.window_rect(id)?;
-        (self.mouse.0 >= x1 - zone && self.mouse.0 < x1).then_some(id)
-    }
-
-    fn set_bar_hover(&mut self, hover: Option<u64>) {
-        if hover == self.bar_hover {
-            return;
-        }
-        self.bar_hover = hover;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_bar_hover(hover.map(|g| (g, self.bar_drag.is_some())));
-        }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
-
-    fn drag_bar(&mut self, id: u64) {
-        let (Some((_, y, h)), Some(view)) = (self.window_rect(id), self.state.viewports.get(&id))
-        else {
-            return;
-        };
-        let frac = ((self.mouse.1 - y) / h.max(1.0)) as f32;
-        let top = crate::scrollbar::top_at(view, frac);
-        if self.bar_sent == Some(top) {
-            return;
-        }
-        self.bar_sent = Some(top);
-        log::debug!("scrollbar: win {} to line {top} ({frac:.2})", view.win);
-        self.send(NvimCommand::Lua(
-            crate::scrollbar::SCROLL_TO.into(),
-            vec![view.win.into(), top.into()],
-        ));
-    }
-
-    fn link_under_mouse(&self) -> Option<(u64, Link)> {
-        let (row, col) = self.mouse_cell()?;
-        let (grid, r, c) = self.state.grid_at(row as i64, col as i64)?;
-        let cells = self.state.grids.get(&grid)?.row_cells(r as usize, &self.state.text);
-        Some((grid, crate::links::at(&cells, c as usize)?))
     }
 
     fn follow(&self, grid: u64, link: Link) {
@@ -1191,180 +1121,6 @@ impl App {
                     vec![win.into(), path.into(), num(line), num(col)],
                 ));
             }
-        }
-    }
-
-    fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
-        let name = match button {
-            MouseButton::Left => "left",
-            MouseButton::Right => "right",
-            MouseButton::Middle => "middle",
-            MouseButton::Back => "x1",
-            MouseButton::Forward => "x2",
-            MouseButton::Other(_) => return,
-        };
-        self.show_pointer();
-        if button == MouseButton::Left {
-            match state {
-                ElementState::Pressed if self.dragging.is_none() => {
-                    if let Some(id) = self.bar_at() {
-                        self.bar_drag = Some(id);
-                        self.bar_sent = None;
-                        self.bar_hover = None;
-                        self.set_bar_hover(Some(id));
-                        self.drag_bar(id);
-                        return;
-                    }
-                    if self.mods.primary()
-                        && !self.over_panel()
-                        && let Some((grid, link)) = self.link_under_mouse()
-                    {
-                        self.link_click = true;
-                        self.follow(grid, link);
-                        return;
-                    }
-                }
-                ElementState::Released if self.link_click => {
-                    self.link_click = false;
-                    return;
-                }
-                ElementState::Released if self.bar_drag.is_some() => {
-                    self.bar_drag = None;
-                    self.bar_hover = None;
-                    let hover = self.bar_at();
-                    self.set_bar_hover(hover);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        match state {
-            ElementState::Pressed if self.over_panel() => {
-                if button == MouseButton::Left {
-                    self.click_preview();
-                }
-            }
-            ElementState::Released if self.dragging != Some(name) && self.over_panel() => {}
-            ElementState::Pressed => {
-                if let Some(latency) = &mut self.latency {
-                    latency.input("mouse", name);
-                }
-                self.dragging = Some(name);
-                self.last_mouse_cell = self.mouse_cell();
-                self.send_mouse(name, "press");
-            }
-            ElementState::Released => {
-                if self.dragging == Some(name) {
-                    self.dragging = None;
-                }
-                self.send_mouse(name, "release");
-            }
-        }
-    }
-
-    fn on_mouse_move(&mut self) {
-        self.show_pointer();
-        if let Some(id) = self.bar_drag {
-            self.drag_bar(id);
-            return;
-        }
-        if self.dragging.is_none() {
-            let hover = self.bar_at();
-            self.set_bar_hover(hover);
-        }
-        self.update_pointer();
-        if self.dragging.is_none() && self.over_panel() {
-            return;
-        }
-        let cell = self.mouse_cell();
-        if cell.is_none() || cell == self.last_mouse_cell {
-            return;
-        }
-        self.last_mouse_cell = cell;
-        match self.dragging {
-            Some(button) => {
-                if let Some(latency) = &mut self.latency {
-                    latency.input("mouse", "drag");
-                }
-                self.send_mouse(button, "drag");
-            }
-            None => self.send_mouse("move", ""),
-        }
-    }
-
-    fn update_pointer(&mut self) {
-        let on_link = self.dragging.is_none()
-            && if self.over_panel() {
-                self.preview_point()
-                    .is_some_and(|(x, y, doc)| doc.link_at(x, y).is_some())
-            } else {
-                self.mods.primary() && self.link_under_mouse().is_some()
-            };
-        if on_link != self.pointer_on_link
-            && let Some(window) = &self.window
-        {
-            window.set_cursor(if on_link {
-                CursorIcon::Pointer
-            } else {
-                CursorIcon::Default
-            });
-            self.pointer_on_link = on_link;
-        }
-    }
-
-    fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.mods.primary() && !self.mods.alt {
-            self.zoom_accum += match delta {
-                MouseScrollDelta::LineDelta(_, y) => y as f64,
-                MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
-            };
-            let steps = self.zoom_accum.trunc();
-            self.zoom_accum -= steps;
-            if steps != 0.0 {
-                self.set_zoom(self.zoom * ZOOM_STEP.powi(steps as i32));
-            }
-            return;
-        }
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
-        if let Some([_, _, _, panel_h]) = renderer.panel_rect().filter(|_| self.over_panel()) {
-            let step = renderer.text_size_px() * 1.5;
-            let dy = match delta {
-                MouseScrollDelta::LineDelta(_, y) => -y * 3.0 * step,
-                MouseScrollDelta::PixelDelta(p) => -p.y as f32,
-            };
-            let current = renderer.preview_scroll();
-            self.preview.scroll_by(current, dy, panel_h);
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
-            return;
-        }
-        let (cell_w, cell_h) = renderer.cell_size();
-        let (dx, dy) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (
-                x as f64 * self.wheel_lines.0,
-                y as f64 * self.wheel_lines.1,
-            ),
-            MouseScrollDelta::PixelDelta(p) => (p.x / cell_w as f64, p.y / cell_h as f64),
-        };
-        self.scroll_accum.0 += dx;
-        self.scroll_accum.1 += dy;
-        let cols = self.scroll_accum.0.trunc();
-        let lines = self.scroll_accum.1.trunc();
-        self.scroll_accum.0 -= cols;
-        self.scroll_accum.1 -= lines;
-        if (lines != 0.0 || cols != 0.0)
-            && let Some(latency) = &mut self.latency
-        {
-            latency.input("wheel", if lines < 0.0 { "down" } else { "up" });
-        }
-        for _ in 0..lines.abs() as u32 {
-            self.send_mouse("wheel", if lines > 0.0 { "up" } else { "down" });
-        }
-        for _ in 0..cols.abs() as u32 {
-            self.send_mouse("wheel", if cols > 0.0 { "left" } else { "right" });
         }
     }
 
@@ -1429,7 +1185,8 @@ impl ApplicationHandler<UserEvent> for App {
         match &event {
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = Mods::new(m, self.config.option_as_alt);
-                self.update_pointer();
+                let mods = self.mods;
+                self.route(|p, layout| p.modifiers(mods, layout));
                 return;
             }
             WindowEvent::KeyboardInput {
@@ -1473,16 +1230,21 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = (position.x, position.y);
-                self.on_mouse_move();
+                let (pos, mods) = ((position.x, position.y), self.mods);
+                self.show_pointer();
+                self.pointer.set_position(pos);
+                self.route(|p, layout| p.moved(pos, mods, layout));
                 return;
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.on_mouse_button(*state, *button);
+                let (state, button, mods) = (*state, *button, self.mods);
+                self.show_pointer();
+                self.route(|p, layout| p.button(state, button, mods, layout));
                 return;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.on_wheel(*delta);
+                let (delta, mods) = (*delta, self.mods);
+                self.route(|p, layout| p.wheel(delta, mods, layout));
                 return;
             }
             WindowEvent::Focused(gained) => {

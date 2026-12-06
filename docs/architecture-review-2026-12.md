@@ -22,7 +22,7 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | 1 | One module per nvim-side extension | Strong | done |
 | 2 | One option registry | Strong (top pick) | done |
 | 3 | One image residency module | Strong | done (grid images; preview textures not yet) |
-| 4 | Pointer routing out of App | Strong | not started |
+| 4 | Pointer routing out of App | Strong | done |
 | 5 | Frame plan separate from GPU submission | Worth exploring | not started |
 | 6 | Server lifecycle behind a port | Worth exploring | not started |
 | 7 | Desktop-shell seam for platform behaviour | Speculative | not started |
@@ -140,6 +140,14 @@ None of these need a GPU.
 - wheel fractions add up to a whole notch
 - a multigrid drag that leaves its grid keeps the offset it started with
 
+**Outcome:** `src/pointer.rs` holds `Pointer`, which owns the gesture state: the position, the held button, the multigrid drag grid and its offset, scrollbar hover, drag and last sent line, the link click, the link cursor, and the wheel and zoom remainders. App moved about 14 fields and 11 methods into it.
+- Every event (`moved`, `button`, `wheel`, `modifiers`) takes the `Mods` and a `Layout` and returns `Intent`s. `Layout` is a read-only snapshot that App builds per event: `&EditorState`, the cell size, the grid size sent to nvim, multigrid, the scrollbar width, and the preview `Panel` (its rect, scroll, text size and document).
+- The intents are `Mouse`, `ScrollbarTo`, `FollowLink`, `PreviewClick` (in document coordinates), `PreviewScroll`, `Zoom` (whole steps), `BarHover`, `LinkCursor` and `Latency`. `App::route` builds the layout and `App::carry_out` performs each intent. `follow` and `click_preview` stay in App, because they open URLs and files.
+- Two bugs were fixed in the move:
+  - With multigrid, the release that ends a drag was routed to the grid under the pointer, because the held button was cleared before the release was sent. It now keeps the drag grid's offset, as the drag events did.
+  - Releasing a scrollbar drag away from the bar left the bar highlighted as dragged. The flag was cleared before the hover was compared, so no update was sent. The release now always tells the renderer.
+- Tests are in `pointer::tests`, with no window or GPU: a drag that starts on the scrollbar sends no nvim input and scrolls monotonically; hovering a scrollbar highlights it once; wheel fractions add up to a whole notch, and `'mousescroll'` sets the lines per notch; the primary modifier with the wheel zooms by whole steps; a multigrid drag that leaves its grid keeps its offset through the release; moves within a cell are sent once; a primary click on a URL follows it and its release goes nowhere; the preview panel takes clicks and the wheel, but a drag from the editor still reaches nvim over it.
+
 ## 5. Frame plan separate from GPU submission (Worth exploring)
 
 **Files:** `renderer/mod.rs`
@@ -211,4 +219,5 @@ There is no `GLOSSARY.md` yet. These terms come from the code; promote them when
 - **wallpaper**: the background image under the text.
 - **jump list / recent**: recent files in the OS jump list or Dock.
 - **extension**: an entry in `nvim::ext::ALL`, nvim-side Lua plus the decoding of what it sends.
+- **pointer / intent**: `Pointer` routes mouse events against a `Layout` snapshot and returns `Intent`s for App to carry out.
 - **Nvright option**: an entry in `settings::OPTIONS`, editable live with `:Nvright`.
