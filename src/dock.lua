@@ -1,6 +1,5 @@
 -- Reports what the Dock icon shows: the number of errors, LSP progress, and
 -- when to ask for attention. Installed by nvright on macOS.
-local chan = ...
 local progress = {}
 local pending = false
 
@@ -11,7 +10,7 @@ local function send()
   for _, p in pairs(progress) do
     percent = percent < 0 and p or math.min(percent, p)
   end
-  pcall(vim.rpcnotify, chan, 'nvright_badge', errors, percent)
+  rpc_notify('nvright_badge', errors, percent)
 end
 
 -- Diagnostics change in bursts while typing: report at most every 150 ms.
@@ -24,7 +23,7 @@ end
 
 -- Bounces the Dock icon once if nvright isn't the focused app.
 _G.nvright_attention = function()
-  pcall(vim.rpcnotify, chan, 'nvright_attention')
+  rpc_notify('nvright_attention')
 end
 
 local group = vim.api.nvim_create_augroup('nvright_dock', { clear = true })

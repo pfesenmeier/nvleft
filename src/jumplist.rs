@@ -2,7 +2,14 @@ use std::path::PathBuf;
 
 use rmpv::Value;
 
-pub const LUA: &str = include_str!("recent.lua");
+// Recent files and directories, for the jump list or the Dock menu.
+pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
+    name: "recent files",
+    lua: include_str!("recent.lua"),
+    notifications: &["nvright_recent"],
+    decode: |_, args| parse_notification(args).map(crate::nvim::NvimEvent::Recent),
+    ..crate::nvim::Extension::NONE
+};
 
 const MAX_FILES: usize = 10;
 const MAX_DIRS: usize = 6;

@@ -13,7 +13,13 @@ use rmpv::Value;
 use layout::{Document, ImageSize, Params, Theme};
 use parse::Highlight;
 
-pub const LUA: &str = include_str!("preview.lua");
+pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
+    name: "markdown preview",
+    lua: include_str!("preview.lua"),
+    notifications: &["nvright_md"],
+    decode: |_, args| parse_notification(args).map(crate::nvim::NvimEvent::Preview),
+    ..crate::nvim::Extension::NONE
+};
 
 pub const TOGGLE: &str = "_G.nvright_preview.toggle()";
 

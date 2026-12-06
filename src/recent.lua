@@ -1,4 +1,3 @@
-local chan = ...
 local distro = vim.env.WSL_DISTRO_NAME or ''
 local home = vim.uv.os_homedir()
 
@@ -8,7 +7,7 @@ end
 
 local function send(kind, path)
   if not skip(path) then
-    pcall(vim.rpcnotify, chan, 'nvright_recent', kind, path, vim.fn.getcwd(), distro)
+    rpc_notify('nvright_recent', kind, path, vim.fn.getcwd(), distro)
   end
 end
 

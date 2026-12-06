@@ -1,4 +1,3 @@
-local chan = ...
 local api = vim.api
 
 local SEARCH, ERROR, WARN, INFO, ADD, CHANGE, DELETE = 1, 2, 3, 4, 5, 6, 7
@@ -16,7 +15,7 @@ local function color(groups, field)
 end
 
 local function send_colors()
-  pcall(vim.rpcnotify, chan, 'nvright_marks', 'colors', {
+  rpc_notify('nvright_marks', 'colors', {
     color({ 'Normal' }, 'fg'),
     color({ 'DiagnosticError' }, 'fg'),
     color({ 'DiagnosticWarn' }, 'fg'),
@@ -92,7 +91,7 @@ local function update()
       local key = buf .. ':' .. table.concat(marks, ',')
       if sent[win] ~= key then
         sent[win] = key
-        pcall(vim.rpcnotify, chan, 'nvright_marks', 'win', win, marks)
+        rpc_notify('nvright_marks', 'win', win, marks)
       end
       seen[win] = true
     end

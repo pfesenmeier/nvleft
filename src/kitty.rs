@@ -6,7 +6,46 @@ use std::sync::mpsc::{Sender, channel};
 use image::RgbaImage;
 use image::imageops::FilterType;
 
-pub const LUA: &str = include_str!("kitty.lua");
+use rmpv::Value;
+
+use crate::nvim::{Extension, NvimEvent, NvimRequest};
+
+// Makes snacks.image send its kitty graphics to nvright.
+pub const EXTENSION: Extension = Extension {
+    name: "kitty graphics",
+    lua: include_str!("kitty.lua"),
+    notifications: &["nvright_kitty"],
+    decode: |_, args| parse_notification(args).map(NvimEvent::Kitty),
+    requests: &["nvright_image_size"],
+    decode_request: |_, args| {
+        let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
+        Some(NvimRequest::ImageSize(host_path(arg(1), arg(0))))
+    },
+    ..Extension::NONE
+};
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    // Escape sequences, as snacks.image writes them to the terminal.
+    Data(Vec<u8>),
+    // The WSL distro the paths in them belong to.
+    Distro(String),
+}
+
+fn parse_notification(args: Vec<Value>) -> Option<Event> {
+    let mut args = args.into_iter();
+    let kind = args.next()?;
+    let bytes = match args.next() {
+        Some(Value::String(s)) => s.into_bytes(),
+        Some(Value::Binary(b)) => b,
+        _ => Vec::new(),
+    };
+    match kind.as_str()? {
+        "data" => Some(Event::Data(bytes)),
+        "distro" => Some(Event::Distro(String::from_utf8_lossy(&bytes).into_owned())),
+        _ => None,
+    }
+}
 
 pub const PLACEHOLDER: char = '\u{10EEEE}';
 
@@ -433,6 +472,36 @@ fn base64(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_notifications() {
+        let decode = |args| match (EXTENSION.decode)("nvright_kitty", args) {
+            Some(NvimEvent::Kitty(event)) => Some(event),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            decode(vec!["data".into(), Value::Binary(b"\x1b_G".to_vec())]),
+            Some(Event::Data(b"\x1b_G".to_vec()))
+        );
+        assert_eq!(
+            decode(vec!["distro".into(), "Ubuntu".into()]),
+            Some(Event::Distro("Ubuntu".into()))
+        );
+        assert_eq!(decode(vec!["boh".into()]), None);
+    }
+
+    #[test]
+    fn decodes_image_size_request() {
+        let request = (EXTENSION.decode_request)(
+            "nvright_image_size",
+            vec!["/home/me/a.png".into(), "".into()],
+        );
+        let Some(NvimRequest::ImageSize(path)) = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(path, PathBuf::from("/home/me/a.png"));
+    }
 
     #[test]
     fn placeholder_with_row_and_col() {

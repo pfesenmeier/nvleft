@@ -10,6 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use winit::event_loop::EventLoopProxy;
 
 use super::handler::{Handoff, NextServer, RedrawHandler, Writer};
+use super::ext::{self, LuaFeatures};
 use super::launch;
 use super::{NvimCommand, coalesce};
 use crate::app::UserEvent;
@@ -250,33 +251,7 @@ vim.api.nvim_create_autocmd('UILeave', {
 "#;
 
 
-const WHEEL: &str = r#"
-local chan = ...
-local busy = false
-local function sync()
-  if busy then
-    return
-  end
-  local s = vim.o.mousescroll
-  local ver = tonumber(s:match('ver:(%d+)')) or 3
-  local hor = tonumber(s:match('hor:(%d+)')) or 6
-  pcall(vim.rpcnotify, chan, 'nvright_wheel', ver, hor)
-  busy = true
-  vim.o.mousescroll = 'ver:1,hor:1'
-  busy = false
-end
-vim.api.nvim_create_autocmd('OptionSet', {
-  group = vim.api.nvim_create_augroup('nvright_wheel', { clear = true }),
-  pattern = 'mousescroll',
-  desc = 'nvright: wheel multiplier',
-  callback = sync,
-})
-sync()
-"#;
-
-const DOCK: &str = include_str!("../dock.lua");
-
-async fn install_lua(nvim: nvim_rs::Neovim<Writer>, lua: LuaFeatures) {
+async fn install_lua(nvim: nvim_rs::Neovim<Writer>, features: LuaFeatures) {
     let id = match nvim.get_chan_info(0).await {
         Ok(info) => info
             .iter()
@@ -288,44 +263,10 @@ async fn install_lua(nvim: nvim_rs::Neovim<Writer>, lua: LuaFeatures) {
             return;
         }
     };
-    if let Err(err) = nvim.exec_lua(WHEEL, vec![id.into()]).await {
-        log::warn!("wheel setup not installed in nvim: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::preview::LUA, vec![id.into()]).await {
-        log::warn!("markdown preview not installed in nvim: {err}");
-    }
-    if lua.multicursor && let Err(err) = nvim.exec_lua(MCURSOR, vec![id.into()]).await {
-        log::warn!("multicursor drawing not set up: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::scrollbar::LUA, vec![id.into()]).await {
-        log::warn!("scrollbar marks not set up in nvim: {err}");
-    }
-    let distros: Vec<rmpv::Value> = crate::distros::installed()
-        .into_iter()
-        .map(rmpv::Value::from)
-        .collect();
-    if let Err(err) = nvim.set_var("nvright_distros", rmpv::Value::Array(distros)).await {
-        log::debug!("g:nvright_distros: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::distros::LUA, vec![id.into()]).await {
-        log::warn!(":NvrightNew not installed: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::settings::LUA, vec![id.into()]).await {
-        log::warn!(":Nvright not installed: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::jumplist::LUA, vec![id.into()]).await {
-        log::warn!("recent files not tracked: {err}");
-    }
-    if let Err(err) = nvim.exec_lua(crate::kitty::LUA, vec![id.into()]).await {
-        log::warn!("kitty graphics not set up in nvim: {err}");
-    }
-    if cfg!(target_os = "macos")
-        && let Err(err) = nvim.exec_lua(DOCK, vec![id.into()]).await
-    {
-        log::warn!("Dock badge not set up: {err}");
-    }
-    if lua.ui_img && let Err(err) = nvim.exec_lua(crate::ui_img::LUA, vec![id.into()]).await {
-        log::warn!("vim.ui.img backend not installed: {err}");
+    for ext in ext::installed(features) {
+        if let Err(err) = nvim.exec_lua(&ext.source(), ext.install_args(id)).await {
+            log::warn!("{} not installed in nvim: {err}", ext.name);
+        }
     }
 }
 
@@ -414,14 +355,6 @@ async fn execute(nvim: &nvim_rs::Neovim<Writer>, cmd: NvimCommand) {
         tokio::spawn(request);
     }
 }
-
-#[derive(Debug, Clone, Copy)]
-pub struct LuaFeatures {
-    pub ui_img: bool,
-    pub multicursor: bool,
-}
-
-const MCURSOR: &str = include_str!("../mcursor.lua");
 
 async fn forward_stderr(stderr: ChildStderr) {
     let mut lines = BufReader::new(stderr).lines();

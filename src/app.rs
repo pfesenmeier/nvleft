@@ -18,7 +18,7 @@ use crate::editor::{EditorState, Layer, MAIN_GRID};
 use crate::input::{self, Mods};
 use crate::latency::Latency;
 use crate::links::Link;
-use crate::nvim::NvimCommand;
+use crate::nvim::{NvimCommand, NvimEvent};
 use crate::nvim::redraw::RedrawEvent;
 use crate::preview::layout::{Document, Params};
 use crate::clipboard::Clip;
@@ -26,7 +26,7 @@ use crate::kitty::{FitKey, Fitted, Kitty};
 use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
-use crate::settings::Effect;
+use crate::settings::{Effect, SettingsRequest};
 use crate::vsync::VSync;
 use crate::window_state::WindowState;
 
@@ -39,21 +39,14 @@ pub enum UserEvent {
     NvimExited(Result<String, String>),
     NvimReattached,
     VSync,
-    Preview(PreviewEvent),
-    WheelLines(f64, f64),
+    // A notification from the nvim-side Lua.
+    Nvim(NvimEvent),
     #[cfg_attr(not(windows), allow(dead_code))]
     Snapshot(u64),
     PreviewMsg(PreviewMsg),
-    KittyData(Vec<u8>),
-    KittyDistro(String),
-    UiImg(crate::ui_img::Event),
-    MultiCursors(Vec<(u32, u32)>),
     KittyFitted(FitKey, Arc<Fitted>),
-    Marks(crate::scrollbar::MarksEvent),
-    Recent(crate::jumplist::RecentEvent),
     JumpListRemoved(Vec<String>),
     Wallpaper(Result<image::RgbaImage, String>),
-    Spawn(String),
     Settings(SettingsRequest, tokio::sync::oneshot::Sender<rmpv::Value>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Open(Vec<crate::os_events::OpenRequest>),
@@ -61,20 +54,6 @@ pub enum UserEvent {
     Menu(crate::os_events::MenuAction),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Quit,
-    // Errors in all buffers, and the lowest LSP progress percentage if any.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Badge(u64, Option<u8>),
-    Attention,
-}
-
-#[derive(Debug)]
-pub enum SettingsRequest {
-    List,
-    Set {
-        name: String,
-        value: String,
-        distro: String,
-    },
 }
 
 pub struct App {
@@ -618,6 +597,61 @@ impl App {
                 vec![path.into()],
             )),
             LinkTarget::Unsupported => log::info!("preview: unsupported link: {url}"),
+        }
+    }
+
+    fn on_nvim(&mut self, event: NvimEvent) {
+        match event {
+            NvimEvent::Preview(event) => self.on_preview(event),
+            NvimEvent::Kitty(crate::kitty::Event::Data(data)) => self.on_kitty(&data),
+            NvimEvent::Kitty(crate::kitty::Event::Distro(distro)) => self.kitty.set_distro(distro),
+            NvimEvent::UiImg(event) => self.on_ui_img(event),
+            NvimEvent::MultiCursors(cells) => {
+                self.state.mcursors = cells;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            NvimEvent::Marks(event) => {
+                match event {
+                    crate::scrollbar::MarksEvent::Colors(colors) => self.state.mark_colors = colors,
+                    crate::scrollbar::MarksEvent::Window(win, marks) => {
+                        let open: Vec<u64> = self.state.viewports.values().map(|v| v.win).collect();
+                        self.state.marks.retain(|w, _| open.contains(w));
+                        self.state.marks.insert(win, marks);
+                    }
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            NvimEvent::Recent(event) if !self.config.hidden => {
+                #[cfg(target_os = "macos")]
+                {
+                    let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
+                        &event;
+                    crate::macos::note_recent(&e.path);
+                }
+                let recent = self.recent.get_or_insert_with(crate::jumplist::Recent::load);
+                if recent.add(event) {
+                    recent.save();
+                    let proxy = self.jump_proxy.clone();
+                    recent.publish(move |removed| {
+                        if !removed.is_empty() {
+                            let _ = proxy.send_event(UserEvent::JumpListRemoved(removed));
+                        }
+                    });
+                }
+            }
+            NvimEvent::Recent(_) => {}
+            NvimEvent::Spawn(distro) if !self.config.hidden => crate::distros::spawn(&distro),
+            NvimEvent::Spawn(distro) => log::info!("hidden, not opening a window in {distro}"),
+            NvimEvent::WheelLines(ver, hor) => {
+                log::debug!("mousescroll: ver {ver}, hor {hor}");
+                self.wheel_lines = (hor, ver);
+            }
+            NvimEvent::Badge(errors, percent) => self.on_badge(errors, percent),
+            NvimEvent::Attention => self.attention(),
         }
     }
 
@@ -1652,16 +1686,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.requested_grid = None;
                 self.sync_grid_size();
             }
-            UserEvent::Preview(event) => self.on_preview(event),
-            UserEvent::KittyData(data) => self.on_kitty(&data),
-            UserEvent::KittyDistro(distro) => self.kitty.set_distro(distro),
-            UserEvent::UiImg(event) => self.on_ui_img(event),
-            UserEvent::MultiCursors(cells) => {
-                self.state.mcursors = cells;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
+            UserEvent::Nvim(event) => self.on_nvim(event),
             UserEvent::KittyFitted(key, image) => {
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
                     renderer.add_image(key, image);
@@ -1684,40 +1709,6 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
-            UserEvent::Marks(event) => {
-                match event {
-                    crate::scrollbar::MarksEvent::Colors(colors) => self.state.mark_colors = colors,
-                    crate::scrollbar::MarksEvent::Window(win, marks) => {
-                        let open: Vec<u64> = self.state.viewports.values().map(|v| v.win).collect();
-                        self.state.marks.retain(|w, _| open.contains(w));
-                        self.state.marks.insert(win, marks);
-                    }
-                }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            UserEvent::Recent(event) if !self.config.hidden => {
-                #[cfg(target_os = "macos")]
-                {
-                    let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
-                        &event;
-                    crate::macos::note_recent(&e.path);
-                }
-                let recent = self.recent.get_or_insert_with(crate::jumplist::Recent::load);
-                if recent.add(event) {
-                    recent.save();
-                    let proxy = self.jump_proxy.clone();
-                    recent.publish(move |removed| {
-                        if !removed.is_empty() {
-                            let _ = proxy.send_event(UserEvent::JumpListRemoved(removed));
-                        }
-                    });
-                }
-            }
-            UserEvent::Recent(_) => {}
-            UserEvent::Spawn(distro) if !self.config.hidden => crate::distros::spawn(&distro),
-            UserEvent::Spawn(distro) => log::info!("hidden, not opening a window in {distro}"),
             UserEvent::JumpListRemoved(removed) => {
                 if let Some(recent) = &mut self.recent
                     && recent.forget(&removed)
@@ -1725,16 +1716,10 @@ impl ApplicationHandler<UserEvent> for App {
                     recent.save();
                 }
             }
-            UserEvent::WheelLines(ver, hor) => {
-                log::debug!("mousescroll: ver {ver}, hor {hor}");
-                self.wheel_lines = (hor, ver);
-            }
             UserEvent::PreviewMsg(msg) => self.on_preview_msg(msg),
             UserEvent::Open(requests) => self.on_open(requests),
             UserEvent::Menu(action) => self.on_menu(action),
             UserEvent::Quit => self.quit(event_loop),
-            UserEvent::Badge(errors, percent) => self.on_badge(errors, percent),
-            UserEvent::Attention => self.attention(),
             UserEvent::VSync => {
                 if self.animating
                     && self.animation_frame_due()

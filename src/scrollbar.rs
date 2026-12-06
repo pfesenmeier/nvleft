@@ -4,7 +4,14 @@ use rmpv::Value;
 
 use crate::nvim::redraw::Viewport;
 
-pub const LUA: &str = include_str!("scrollbar.lua");
+// Search, diagnostic and git marks for the scrollbar.
+pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
+    name: "scrollbar marks",
+    lua: include_str!("scrollbar.lua"),
+    notifications: &["nvright_marks"],
+    decode: |_, args| parse_notification(args).map(crate::nvim::NvimEvent::Marks),
+    ..crate::nvim::Extension::NONE
+};
 
 pub const SCROLL_TO: &str = r#"
 local win, top = ...
