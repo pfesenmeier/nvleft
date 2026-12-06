@@ -70,34 +70,6 @@ if lnum then
 end
 "#;
 
-pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{HSTRING, w};
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &HSTRING::from(url),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Err(err) = std::process::Command::new(opener).arg(url).spawn() {
-            log::warn!("{opener} {url}: {err}");
-        }
-    }
-}
-
 fn separator(s: &str) -> bool {
     s.chars().next().is_some_and(|c| {
         c.is_whitespace()

@@ -547,24 +547,6 @@ pub fn link_target(url: &str) -> LinkTarget {
     }
 }
 
-pub fn open_url(url: &str) {
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = std::process::Command::new("rundll32.exe");
-        cmd.args(["url.dll,FileProtocolHandler", url]);
-        cmd
-    } else {
-        let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(url);
-        cmd
-    };
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(err) => log::warn!("preview: {url} not opened: {err}"),
-    }
-}
-
 pub fn resolve_image(md_path: &str, url: &str, distro: &str) -> Option<ImageSource> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {

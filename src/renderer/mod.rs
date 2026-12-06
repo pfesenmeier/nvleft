@@ -428,7 +428,9 @@ impl Renderer {
         self.planner.drawn().cursor_cell
     }
 
-    // Builds what the frame draws into the atlas, in one pass of the row cache.
+    // Builds what the frame draws into the atlas, in one pass of the row
+    // cache. Each step runs even if one before it failed, so that after the
+    // atlas was cleared as much as fits is drawn.
     fn prepare(
         &mut self,
         order: &[Placed],
@@ -437,9 +439,10 @@ impl Renderer {
         pane: Option<&Paint>,
     ) -> Result<(), AtlasFull> {
         self.rows.start();
-        self.prepare_preview(pane)?;
-        self.update_rows(order, state, images)?;
-        self.prepare_ui_images(images)
+        let preview = self.prepare_preview(pane);
+        let rows = self.update_rows(order, state, images);
+        let ui = self.prepare_ui_images(images);
+        preview.and(rows).and(ui)
     }
 
     // Builds the text an input method is composing, at the origin. The plan

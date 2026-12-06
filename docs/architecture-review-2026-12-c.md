@@ -6,9 +6,9 @@ A third survey, made at `d6a8852`, after the [data modeling audit](data-modeling
 
 | # | Candidate | Strength | Status |
 |---|---|---|---|
-| 8 | Bug: a full atlas crashes the renderer (from the second review) | — | half done with 5: a row missing from the cache is left out instead of panicking. Pictures larger than the atlas are still put in it. |
-| 14 | Bug: preview links don't open on macOS, and ignore `--hidden` | — | not started |
-| 15 | Desktop side effects behind one port, with a quiet adapter for `--hidden` | Strong (top pick) | not started |
+| 8 | Bug: a full atlas crashes the renderer (from the second review) | — | done (see the second review); with 5, the frame plan leaves out rows missing from the cache, and the test it asked for is in `renderer::plan::tests` |
+| 14 | Bug: preview links don't open on macOS, and ignore `--hidden` | — | done |
+| 15 | Desktop side effects behind one port, with a quiet adapter for `--hidden` | Strong (top pick) | done |
 | 16 | The server's file system as one session value | Worth doing | not started |
 | 17 | The renderer's cache keys as values | Worth exploring (do with 5) | done, with 5 |
 | 18 | Which server an event or command belongs to | Speculative | not started |
@@ -107,6 +107,16 @@ The real and quiet adapters already exist in practice, spread over the `if`s, so
 
 **Cost:** about 60 lines moved, one trait, one `Box`. By the deletion test it is deep enough: deleting `Desktop` puts 10 checks back into 8 call sites.
 
+**Outcome:** bug 14 was fixed first, on its own (`preview::open_url` deleted; a preview link goes through the grid's code). Then `src/desktop.rs` took every effect outside the window:
+
+- `Desktop` has `open_url`, `set_badge`, `request_attention`, `note_recent`, `forget_recent`, `spawn_window`, `saved_place` and `save_place`. Reading `window.toml` joined the list, because "no window.toml" covers loading it too, and the jump list's answer (`JumpListRemoved`) became `forget_recent`, because the recent-items list is now held by the adapter instead of `App`.
+- `Real` holds today's code: `links::open_url` moved into it (one `open_url`, which now reaps the opener on macOS and Linux as the preview's did), and so did the recent-items bookkeeping from the `Recent` arm. The per-OS calls still go through `platform`.
+- `Quiet` logs and does nothing. `desktop::new(hidden, proxy)` picks the adapter once, in `App::new`.
+- `App` lost `recent` and every `config.hidden` check around an effect: `follow`, `on_badge`, `attention`, the `Recent` and `Spawn` arms, `exiting`, and the `WindowState::load` filter in `init`. `MenuAction::NewWindow` now goes through the port too. What still reads `hidden` is about the window: `with_active`, showing it (`init`, `show_when_ready`), `platform::window_attributes`, `window_created` (the menu bar), `configure_event_loop` (the snapshot hook) and `macos::detach`.
+- The attention rule is `desktop::errors_want_attention(before, now, focused)`, tested in `desktop::tests`.
+
+Not done: a recording adapter. The tests the candidate listed for it (a preview link and a grid link both reach `open_url`) need `App` without a window, which nothing provides yet. Both call sites call the same method, and there is one `open_url`, so bug 14 can't come back in the same form.
+
 ## 16. The server's file system as one session value (Worth doing)
 
 **Files:**
@@ -174,7 +184,7 @@ By the deletion test this is weak alone, which is why it should go with 5.
 - `renderer/plan.rs` holds `Planner`, the frame plan. It owns `Style`, `Motion` (the cursor, scrolls, fades, slides, opening floats, the backdrop), the scrollbar fades and `Drawn`. `Planner::plan` takes an `Input` (the editor state and overlays, the draw order, the changes, the drawn rows, the cell metrics, the screen size, the prepared preview, UI pictures and preedit, when the wallpaper was set, and the time) and returns what to draw, with `animating`. It needs no GPU.
 - `Renderer::render` is now three steps: `prepare` builds the rows, the preview and the pictures into the atlas (again after clearing it if it was full), `Planner::plan`, then upload and draw. The preedit is built into the atlas in `prepare_preedit` and placed at the cursor by the plan.
 - `renderer/rows.rs` holds `RowCache`, keyed by `RowKey { rev, atlas, images, default_bg }`, and `PreviewKey` in place of the tuple. The atlas has an `epoch` that moves on each `clear`, so a font or scale change needs no other invalidation. `clear_wallpaper` and `set_wallpaper` no longer clear the row cache: the wallpaper reaches a row only through `default_bg`, which is in the key (`paints_default_bg`). The image store's revision now only decides when the atlas drops dead pictures.
-- Each attempt at building a frame is a pass of the cache: only rows built or confirmed in the current pass are given to the plan. A row built against an atlas that was then cleared, or one whose build failed, is left out of the frame. This is the first half of bug 8's quick fix: a full atlas no longer panics.
+- Each attempt at building a frame is a pass of the cache: only rows built or confirmed in the current pass are given to the plan. A row built against an atlas that was then cleared, or one whose build failed, is left out of the frame. This replaces `cover_missing_rows` from bug 8's fix: the plan draws an empty row for a row that isn't ready. `prepare` keeps that fix's other half, running each of its steps even if one before failed.
 - Tests in `renderer::plan::tests` step a fake clock: an opening float fades in and `animating` turns false; a float opening at the cursor is not animated; a slide's offset ends at zero; a frame with no drawn rows (the atlas was full) is planned without a panic, and the next scroll animates from it. `renderer::rows::tests`: a row is built again only when its key changes; a row drawn before a wallpaper was set is drawn again after; only rows of the current pass are given out; a failed build is not.
 
 ## 18. Which server an event or command belongs to (Speculative)

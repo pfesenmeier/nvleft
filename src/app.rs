@@ -15,6 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clipboard::Clip;
 use crate::config::Config;
+use crate::desktop::{self, Desktop};
 use crate::editor::{EditorState, GridChange, MAIN_GRID, Overlays, Preedit};
 use crate::geometry::{CellSize, Geometry, GridSize, Rect};
 use crate::images::{Done, ImageStore};
@@ -72,7 +73,8 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     vsync: Option<VSync>,
     latency: Option<Latency>,
-    recent: Option<crate::jumplist::Recent>,
+    // Everything outside the window; does nothing with --hidden.
+    desktop: Box<dyn Desktop>,
     os: Os,
     reveal: Reveal,
     shown: Shown,
@@ -186,6 +188,7 @@ impl App {
         let images = ImageStore::spawn(move |done| {
             let _ = images_proxy.send_event(UserEvent::Images(done));
         });
+        let desktop = desktop::new(config.hidden, proxy.clone());
         let vsync = VSync::new(proxy.clone())
             .inspect_err(|err| log::warn!("vsync thread not started: {err}"))
             .ok();
@@ -199,7 +202,7 @@ impl App {
             proxy,
             vsync,
             latency,
-            recent: None,
+            desktop,
             os: Os {
                 mods: Mods::default(),
                 focused: true,
@@ -241,7 +244,7 @@ impl App {
             .with_visible(false)
             .with_active(!self.config.hidden);
         let mut maximized = false;
-        if let Some(saved) = WindowState::load().filter(|_| !self.config.hidden) {
+        if let Some(saved) = self.desktop.saved_place() {
             let visible = event_loop.available_monitors().any(|m| {
                 let (p, s) = (m.position(), m.size());
                 let (x, y) = (saved.x + 50, saved.y + 10);
@@ -547,7 +550,8 @@ impl App {
                     "_G.nvright_preview.open_file(...)".into(),
                     vec![path.into()],
                 )),
-                pane::Effect::OpenUrl(url) => crate::preview::open_url(&url),
+                // Through the same code as a URL in the grid.
+                pane::Effect::OpenUrl(url) => self.desktop.open_url(&url),
             }
         }
         self.reconcile();
@@ -579,26 +583,8 @@ impl App {
                 session.overlays.marks.apply(event, open);
                 self.request_redraw();
             }
-            NvimEvent::Recent(event) if !self.config.hidden => {
-                let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
-                    &event;
-                platform::note_recent(&e.path);
-                let recent = self
-                    .recent
-                    .get_or_insert_with(crate::jumplist::Recent::load);
-                if recent.add(event) {
-                    recent.save();
-                    let proxy = self.proxy.clone();
-                    recent.publish(move |removed| {
-                        if !removed.is_empty() {
-                            let _ = proxy.send_event(UserEvent::JumpListRemoved(removed));
-                        }
-                    });
-                }
-            }
-            NvimEvent::Recent(_) => {}
-            NvimEvent::Spawn(distro) if !self.config.hidden => crate::distros::spawn(&distro),
-            NvimEvent::Spawn(distro) => log::info!("hidden, not opening a window in {distro}"),
+            NvimEvent::Recent(event) => self.desktop.note_recent(event),
+            NvimEvent::Spawn(distro) => self.desktop.spawn_window(&distro),
             NvimEvent::WheelLines(ver, hor) => {
                 log::debug!("mousescroll: ver {ver}, hor {hor}");
                 self.session.pointer.set_wheel_lines(hor, ver);
@@ -729,18 +715,15 @@ impl App {
     // nvright isn't the focused app.
     fn attention(&self) {
         if !self.os.focused
-            && !self.config.hidden
             && let Some(window) = &self.window
         {
-            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            self.desktop.request_attention(window);
         }
     }
 
     fn on_badge(&mut self, errors: u64, percent: Option<u8>) {
-        if !self.config.hidden {
-            platform::set_badge(errors, percent);
-        }
-        if errors > self.session.errors {
+        self.desktop.set_badge(errors, percent);
+        if desktop::errors_want_attention(self.session.errors, errors, self.os.focused) {
             self.attention();
         }
         self.session.errors = errors;
@@ -817,7 +800,7 @@ impl App {
     fn on_menu(&mut self, action: crate::os_events::MenuAction) {
         use crate::os_events::MenuAction;
         match action {
-            MenuAction::NewWindow => crate::distros::spawn(""),
+            MenuAction::NewWindow => self.desktop.spawn_window(""),
             MenuAction::Settings => self.send(NvimCommand::Lua(
                 "if _G.nvright_settings then _G.nvright_settings() end".into(),
                 vec![],
@@ -1002,8 +985,7 @@ impl App {
 
     fn follow(&self, grid: u64, link: Link) {
         match link {
-            Link::Url(url) if self.config.hidden => log::info!("hidden, not opening {url}"),
-            Link::Url(url) => crate::links::open_url(&url),
+            Link::Url(url) => self.desktop.open_url(&url),
             Link::File { path, line, col } => {
                 let win = self.session.state.viewports.get(&grid).map_or(0, |v| v.win);
                 let num = |n: Option<u32>| n.map_or(rmpv::Value::Nil, rmpv::Value::from);
@@ -1246,11 +1228,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let Some(window) = &self.window else { return };
-        if self.config.hidden {
-            return;
-        }
-        if let Some(geometry) = platform::saved_geometry(window, self.place) {
-            geometry.save();
+        if let Some(place) = platform::saved_geometry(window, self.place) {
+            self.desktop.save_place(place);
         }
     }
 
@@ -1304,13 +1283,7 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
-            UserEvent::JumpListRemoved(removed) => {
-                if let Some(recent) = &mut self.recent
-                    && recent.forget(&removed)
-                {
-                    recent.save();
-                }
-            }
+            UserEvent::JumpListRemoved(removed) => self.desktop.forget_recent(&removed),
             UserEvent::PreviewMsg(msg) => {
                 let effects = self.pane.on_msg(msg, &mut self.images);
                 self.on_pane(effects);
