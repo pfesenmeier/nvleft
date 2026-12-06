@@ -214,7 +214,9 @@ impl Builder {
         };
         match self.stack.last_mut() {
             Some(
-                Frame::Quote(_, blocks, _) | Frame::Footnote(_, blocks, _) | Frame::Indent(blocks, _),
+                Frame::Quote(_, blocks, _)
+                | Frame::Footnote(_, blocks, _)
+                | Frame::Indent(blocks, _),
             ) => blocks.push(block),
             Some(Frame::Item(item)) => item.blocks.push(block),
             _ => self.root.push(block),

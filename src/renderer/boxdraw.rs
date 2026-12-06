@@ -396,7 +396,12 @@ impl Canvas {
                     '\u{259e}' => 0b0110,
                     _ => 0b0111,
                 };
-                let cells = [(0, 0, mx, my), (mx, 0, fw, my), (0, my, mx, fh), (mx, my, fw, fh)];
+                let cells = [
+                    (0, 0, mx, my),
+                    (mx, 0, fw, my),
+                    (0, my, mx, fh),
+                    (mx, my, fw, fh),
+                ];
                 for (i, (x0, y0, x1, y1)) in cells.into_iter().enumerate() {
                     if quads & (0b1000 >> i) != 0 {
                         self.rect(x0, y0, x1, y1, 1.0);

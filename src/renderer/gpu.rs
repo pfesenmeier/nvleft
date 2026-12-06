@@ -156,9 +156,7 @@ impl Gpu {
     pub fn acquire(&mut self) -> Result<Frame> {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => Ok(Frame::Ready(tex)),
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                Ok(Frame::Ready(tex))
-            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(Frame::Ready(tex)),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 Ok(Frame::Skip)
             }

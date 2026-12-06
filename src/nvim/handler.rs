@@ -47,11 +47,7 @@ pub struct RedrawHandler {
 }
 
 impl RedrawHandler {
-    pub fn new(
-        proxy: EventLoopProxy<UserEvent>,
-        started: Instant,
-        handoff: Arc<Handoff>,
-    ) -> Self {
+    pub fn new(proxy: EventLoopProxy<UserEvent>, started: Instant, handoff: Arc<Handoff>) -> Self {
         Self {
             pending: Arc::default(),
             proxy,

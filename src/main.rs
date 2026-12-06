@@ -12,11 +12,11 @@ mod jumplist;
 mod kitty;
 mod latency;
 mod links;
+#[cfg(target_os = "macos")]
+mod macos;
 mod nvim;
 mod os_events;
 mod pointer;
-#[cfg(target_os = "macos")]
-mod macos;
 mod preview;
 mod renderer;
 mod scrollbar;
@@ -72,8 +72,8 @@ fn main() -> Result<()> {
     log::info!("config: {config:?}");
     nvim::prefetch_login_env();
     let mut config = config;
-    config.nvim.setup = appearance::system()
-        .map(|theme| appearance::startup_cmd(theme, config.system_background));
+    config.nvim.setup =
+        appearance::system().map(|theme| appearance::startup_cmd(theme, config.system_background));
 
     let fonts = std::thread::Builder::new().name("fonts".into()).spawn(|| {
         let start = std::time::Instant::now();

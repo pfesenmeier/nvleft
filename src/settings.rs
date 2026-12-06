@@ -118,7 +118,11 @@ fn ranged(v: &str, lo: f32, hi: f32) -> Result<f32> {
 }
 
 fn size(v: &str) -> Result<Option<f32>> {
-    let n = v.parse().ok().filter(|s: &f32| *s > 0.0).context("expected a size > 0")?;
+    let n = v
+        .parse()
+        .ok()
+        .filter(|s: &f32| *s > 0.0)
+        .context("expected a size > 0")?;
     Ok(Some(n))
 }
 
@@ -155,8 +159,24 @@ fn show_present_mode(v: &Option<wgpu::PresentMode>) -> String {
 }
 
 pub const OPTIONS: &[Opt] = &[
-    opt!("font", Kind::Font, Font, "font family, empty = from guifont", font, some_text, show_opt),
-    opt!("font-size", Kind::Number, Font, "points, empty = from guifont", font_size, size, show_opt),
+    opt!(
+        "font",
+        Kind::Font,
+        Font,
+        "font family, empty = from guifont",
+        font,
+        some_text,
+        show_opt
+    ),
+    opt!(
+        "font-size",
+        Kind::Number,
+        Font,
+        "points, empty = from guifont",
+        font_size,
+        size,
+        show_opt
+    ),
     opt!(
         "font-weight",
         Kind::Number,
@@ -164,7 +184,11 @@ pub const OPTIONS: &[Opt] = &[
         "100-900",
         font_weight,
         |v: &str| -> Result<Option<u16>> {
-            let w: u16 = v.parse().ok().filter(|w| (100..=900).contains(w)).context("expected 100-900")?;
+            let w: u16 = v
+                .parse()
+                .ok()
+                .filter(|w| (100..=900).contains(w))
+                .context("expected 100-900")?;
             Ok(Some(w))
         },
         show_opt,
@@ -182,10 +206,42 @@ pub const OPTIONS: &[Opt] = &[
         },
         |h: &bool| HINTING[*h as usize].to_string(),
     ),
-    opt!("cursor-animation", Kind::Number, Renderer, "ms, 0 = off", cursor_animation_ms, ms, show),
-    opt!("cursor-trail", Kind::Number, Renderer, "0-1", cursor_trail, |v| ranged(v, 0.0, 1.0), show),
-    opt!("scroll-animation", Kind::Number, Renderer, "ms, 0 = off", scroll_animation_ms, ms, show),
-    opt!("text-fade", Kind::Number, Renderer, "fade-in of typed text, ms", text_fade_ms, ms, show),
+    opt!(
+        "cursor-animation",
+        Kind::Number,
+        Renderer,
+        "ms, 0 = off",
+        cursor_animation_ms,
+        ms,
+        show
+    ),
+    opt!(
+        "cursor-trail",
+        Kind::Number,
+        Renderer,
+        "0-1",
+        cursor_trail,
+        |v| ranged(v, 0.0, 1.0),
+        show
+    ),
+    opt!(
+        "scroll-animation",
+        Kind::Number,
+        Renderer,
+        "ms, 0 = off",
+        scroll_animation_ms,
+        ms,
+        show
+    ),
+    opt!(
+        "text-fade",
+        Kind::Number,
+        Renderer,
+        "fade-in of typed text, ms",
+        text_fade_ms,
+        ms,
+        show
+    ),
     opt!(
         "text-slide",
         Kind::Number,
@@ -195,8 +251,24 @@ pub const OPTIONS: &[Opt] = &[
         ms,
         show,
     ),
-    opt!("float-animation", Kind::Number, Renderer, "floats fading in, ms", float_animation_ms, ms, show),
-    opt!("floating-shadow", Kind::Bool, Renderer, "shadow under floats", floating_shadow, parse_bool, show),
+    opt!(
+        "float-animation",
+        Kind::Number,
+        Renderer,
+        "floats fading in, ms",
+        float_animation_ms,
+        ms,
+        show
+    ),
+    opt!(
+        "floating-shadow",
+        Kind::Bool,
+        Renderer,
+        "shadow under floats",
+        floating_shadow,
+        parse_bool,
+        show
+    ),
     opt!(
         "backdrop",
         Kind::Number,
@@ -224,7 +296,15 @@ pub const OPTIONS: &[Opt] = &[
         |v| ranged(v, 0.0, 1.0),
         show,
     ),
-    opt!("blur", Kind::Bool, Blur, "acrylic behind the window, needs opacity < 1", blur, parse_bool, show),
+    opt!(
+        "blur",
+        Kind::Bool,
+        Blur,
+        "acrylic behind the window, needs opacity < 1",
+        blur,
+        parse_bool,
+        show
+    ),
     opt!(
         "opacity",
         Kind::Number,
@@ -259,8 +339,24 @@ pub const OPTIONS: &[Opt] = &[
         parse_present_mode,
         show_present_mode,
     ),
-    opt!("multigrid", Kind::Bool, Restart, "ext_multigrid", multigrid, parse_bool, show),
-    opt!("ui-img", Kind::Bool, Restart, "images from vim.ui.img, Neovim 0.13+", ui_img, parse_bool, show),
+    opt!(
+        "multigrid",
+        Kind::Bool,
+        Restart,
+        "ext_multigrid",
+        multigrid,
+        parse_bool,
+        show
+    ),
+    opt!(
+        "ui-img",
+        Kind::Bool,
+        Restart,
+        "images from vim.ui.img, Neovim 0.13+",
+        ui_img,
+        parse_bool,
+        show
+    ),
     opt!(
         "multicursor",
         Kind::Bool,
@@ -279,7 +375,15 @@ pub const OPTIONS: &[Opt] = &[
         |v| ranged(v, 0.2, 0.8),
         show,
     ),
-    opt!("preview-font", Kind::Font, Preview, "markdown preview font", preview_font, some_text, show_opt),
+    opt!(
+        "preview-font",
+        Kind::Font,
+        Preview,
+        "markdown preview font",
+        preview_font,
+        some_text,
+        show_opt
+    ),
     opt!(
         "preview-font-size",
         Kind::Number,
@@ -334,8 +438,24 @@ pub const OPTIONS: &[Opt] = &[
         |v| OptionAsAlt::parse(v).context("expected both, left, right or none"),
         |o: &OptionAsAlt| o.name().to_string(),
     ),
-    opt!("shell", Kind::Text, Restart, "login shell nvim starts from", nvim.shell, some_text, show_opt),
-    opt!("nvim", Kind::Text, Restart, "nvim to run, e.g. a nightly build", nvim.nvim, text, show),
+    opt!(
+        "shell",
+        Kind::Text,
+        Restart,
+        "login shell nvim starts from",
+        nvim.shell,
+        some_text,
+        show_opt
+    ),
+    opt!(
+        "nvim",
+        Kind::Text,
+        Restart,
+        "nvim to run, e.g. a nightly build",
+        nvim.nvim,
+        text,
+        show
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static Opt> {
@@ -347,7 +467,11 @@ pub fn windows_path(distro: &str, path: &str) -> String {
         && let Some((drive, rest)) = rest.split_once('/').or(Some((rest, "")))
         && drive.len() == 1
     {
-        return format!("{}:\\{}", drive.to_ascii_uppercase(), rest.replace('/', "\\"));
+        return format!(
+            "{}:\\{}",
+            drive.to_ascii_uppercase(),
+            rest.replace('/', "\\")
+        );
     }
     if path.starts_with('/') && !distro.is_empty() {
         return format!(r"\\wsl.localhost\{distro}{}", path.replace('/', "\\"));
@@ -393,7 +517,8 @@ pub fn save(file: &Path, opt: &Opt, value: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    let line = (!value.is_empty()).then(|| format!("{} = {}", opt.name, toml_value(opt.kind, value)));
+    let line =
+        (!value.is_empty()).then(|| format!("{} = {}", opt.name, toml_value(opt.kind, value)));
     let text = update_toml(&text, opt.name, line.as_deref());
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
@@ -409,7 +534,12 @@ pub const EXTENSION: Extension = Extension {
     lua: LUA,
     requests: &["nvright_settings", "nvright_set"],
     decode_request: |name, args| {
-        let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
+        let arg = |i: usize| {
+            args.get(i)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
         Some(NvimRequest::Settings(match name {
             "nvright_settings" => SettingsRequest::List,
             _ => SettingsRequest::Set {
@@ -542,7 +672,10 @@ mod tests {
         };
         assert_eq!(decode("nvright_settings", vec![]), SettingsRequest::List);
         assert_eq!(
-            decode("nvright_set", vec!["blur".into(), "true".into(), "Ubuntu".into()]),
+            decode(
+                "nvright_set",
+                vec!["blur".into(), "true".into(), "Ubuntu".into()]
+            ),
             SettingsRequest::Set {
                 name: "blur".into(),
                 value: "true".into(),
@@ -558,12 +691,18 @@ mod tests {
             update_toml(text, "text-fade", Some("text-fade = 120")),
             "# fade\ntext-fade = 120\nshell = \"/bin/zsh\"\n"
         );
-        assert_eq!(update_toml(text, "text-fade", None), "# fade\nshell = \"/bin/zsh\"\n");
+        assert_eq!(
+            update_toml(text, "text-fade", None),
+            "# fade\nshell = \"/bin/zsh\"\n"
+        );
         assert_eq!(
             update_toml(text, "blur", Some("blur = true")),
             "# fade\ntext-fade = 0\nshell = \"/bin/zsh\"\nblur = true\n"
         );
-        assert_eq!(update_toml("", "blur", Some("blur = true")), "blur = true\n");
+        assert_eq!(
+            update_toml("", "blur", Some("blur = true")),
+            "blur = true\n"
+        );
         assert_eq!(
             update_toml("text-fade-x = 1\n", "text-fade", Some("text-fade = 2")),
             "text-fade-x = 1\ntext-fade = 2\n"
@@ -579,8 +718,14 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(windows_path("arch", "/mnt/c/Users/me/a.jpg"), r"C:\Users\me\a.jpg");
-        assert_eq!(windows_path("arch", "/home/me/a.png"), r"\\wsl.localhost\arch\home\me\a.png");
+        assert_eq!(
+            windows_path("arch", "/mnt/c/Users/me/a.jpg"),
+            r"C:\Users\me\a.jpg"
+        );
+        assert_eq!(
+            windows_path("arch", "/home/me/a.png"),
+            r"\\wsl.localhost\arch\home\me\a.png"
+        );
         assert_eq!(windows_path("arch", r"D:\x.png"), r"D:\x.png");
         assert_eq!(windows_path("", "/home/me/a.png"), "/home/me/a.png");
     }
@@ -604,7 +749,11 @@ mod tests {
         let default = Config::default();
         for o in OPTIONS {
             let name = o.name;
-            assert_eq!(find(name).map(|f| f.name), Some(name), "{name} is listed twice");
+            assert_eq!(
+                find(name).map(|f| f.name),
+                Some(name),
+                "{name} is listed twice"
+            );
             let before = o.get(&default);
             let value = sample(o, &before);
 
@@ -616,7 +765,9 @@ mod tests {
             // config.toml, written as :Nvright saves it
             let line = format!("{name} = {}", toml_value(o.kind, &value));
             let mut from_file = Config::default();
-            from_file.apply_file(&line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+            from_file
+                .apply_file(&line)
+                .unwrap_or_else(|e| panic!("{line}: {e:#}"));
             assert_eq!(o.get(&from_file), value, "{line}");
 
             // :Nvright set <name> with an empty value

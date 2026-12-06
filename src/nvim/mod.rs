@@ -5,10 +5,10 @@ mod login_env;
 pub mod redraw;
 mod session;
 
+pub use ext::{Extension, LuaFeatures, NvimEvent, NvimRequest};
 pub use login_env::{
     CHILD as CHILD_ENV, get as login_env, prefetch as prefetch_login_env, take_child_flag,
 };
-pub use ext::{Extension, LuaFeatures, NvimEvent, NvimRequest};
 pub use session::run;
 
 #[derive(Debug, Clone, PartialEq)]

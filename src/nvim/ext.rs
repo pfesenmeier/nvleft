@@ -106,7 +106,9 @@ pub const ALL: &[&Extension] = &[
 ];
 
 pub fn for_notification(name: &str) -> Option<&'static Extension> {
-    ALL.iter().copied().find(|e| e.notifications.contains(&name))
+    ALL.iter()
+        .copied()
+        .find(|e| e.notifications.contains(&name))
 }
 
 pub fn for_request(name: &str) -> Option<&'static Extension> {
@@ -138,10 +140,19 @@ const MULTICURSOR: Extension = Extension {
     notifications: &["nvright_mcursors"],
     decode: |_, args| {
         let flat: Vec<u32> = match args.first() {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).map(|n| n as u32).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as u32)
+                .collect(),
             _ => Vec::new(),
         };
-        let cells = flat.as_chunks::<2>().0.iter().map(|&[r, c]| (r, c)).collect();
+        let cells = flat
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[r, c]| (r, c))
+            .collect();
         Some(NvimEvent::MultiCursors(cells))
     },
     ..Extension::NONE
@@ -155,7 +166,10 @@ const DOCK: Extension = Extension {
     decode: |name, args| match name {
         "nvright_badge" => {
             let n = |i: usize| args.get(i).and_then(Value::as_i64).unwrap_or(-1);
-            Some(NvimEvent::Badge(n(0).max(0) as u64, u8::try_from(n(1)).ok()))
+            Some(NvimEvent::Badge(
+                n(0).max(0) as u64,
+                u8::try_from(n(1)).ok(),
+            ))
         }
         _ => Some(NvimEvent::Attention),
     },
@@ -195,16 +209,32 @@ mod tests {
             let notified = sent(ext.lua, "rpc_notify");
             let requested = sent(ext.lua, "rpc_request");
             for name in &notified {
-                assert!(ext.notifications.contains(&name.as_str()), "{}: {name}", ext.name);
+                assert!(
+                    ext.notifications.contains(&name.as_str()),
+                    "{}: {name}",
+                    ext.name
+                );
             }
             for name in &requested {
-                assert!(ext.requests.contains(&name.as_str()), "{}: {name}", ext.name);
+                assert!(
+                    ext.requests.contains(&name.as_str()),
+                    "{}: {name}",
+                    ext.name
+                );
             }
             for name in ext.notifications {
-                assert!(notified.iter().any(|n| n == name), "{}: {name} is never sent", ext.name);
+                assert!(
+                    notified.iter().any(|n| n == name),
+                    "{}: {name} is never sent",
+                    ext.name
+                );
             }
             for name in ext.requests {
-                assert!(requested.iter().any(|n| n == name), "{}: {name} is never sent", ext.name);
+                assert!(
+                    requested.iter().any(|n| n == name),
+                    "{}: {name} is never sent",
+                    ext.name
+                );
             }
         }
     }
@@ -224,7 +254,12 @@ mod tests {
     #[test]
     fn features_choose_what_is_installed() {
         let names = |ui_img, multicursor| -> Vec<&str> {
-            installed(LuaFeatures { ui_img, multicursor }).map(|e| e.name).collect()
+            installed(LuaFeatures {
+                ui_img,
+                multicursor,
+            })
+            .map(|e| e.name)
+            .collect()
         };
         let all = names(true, true);
         let none = names(false, false);
@@ -248,7 +283,10 @@ mod tests {
             .and_then(|v| v.split('.').next())
             .and_then(|m| m.parse::<u32>().ok());
         if minor.is_some_and(|m| m < 10) {
-            return eprintln!("{} is older than 0.10, skipped", version.lines().next().unwrap_or(""));
+            return eprintln!(
+                "{} is older than 0.10, skipped",
+                version.lines().next().unwrap_or("")
+            );
         }
         let dir = std::env::temp_dir().join(format!("nvright-ext-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

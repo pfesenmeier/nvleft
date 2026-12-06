@@ -245,7 +245,12 @@ impl Config {
             }
         } else if !config.nvim.no_wsl {
             config.nvim.infer_wsl_location();
-        } else if config.nvim.shell.as_deref().is_some_and(|s| s.starts_with('/')) {
+        } else if config
+            .nvim
+            .shell
+            .as_deref()
+            .is_some_and(|s| s.starts_with('/'))
+        {
             config.nvim.shell = None;
         }
         Ok(config)
@@ -288,9 +293,13 @@ impl Config {
                 "--config" => {
                     args.next();
                 }
-                "--latency" | "--no-wsl" | "--hidden" | "--wait" => self.set_flag(&arg[2..], true)?,
+                "--latency" | "--no-wsl" | "--hidden" | "--wait" => {
+                    self.set_flag(&arg[2..], true)?
+                }
                 "-f" => self.wait = true,
-                flag if flag.starts_with("--") && is_bool_option(&flag[2..]) => self.set_flag(&flag[2..], true)?,
+                flag if flag.starts_with("--") && is_bool_option(&flag[2..]) => {
+                    self.set_flag(&flag[2..], true)?
+                }
                 flag if flag.starts_with("--no-") && is_bool_option(&flag[5..]) => {
                     self.set_flag(&flag[5..], false)?
                 }
@@ -427,8 +436,12 @@ mod tests {
             .unwrap();
         assert_eq!(c.font_weight, Some(600));
         assert_eq!(c.nvim.args, ["-u", "x.lua", "file.rs"]);
-        c.apply_args(vec!["--no-ui-img".into(), "--blur".into(), "--no-wsl".into()])
-            .unwrap();
+        c.apply_args(vec![
+            "--no-ui-img".into(),
+            "--blur".into(),
+            "--no-wsl".into(),
+        ])
+        .unwrap();
         assert_eq!((c.ui_img, c.blur, c.nvim.no_wsl), (false, true, true));
         assert!(c.apply_args(vec!["--no-font".into()]).is_err());
         assert!(c.apply_file("pippo = 1").is_err());

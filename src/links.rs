@@ -76,11 +76,22 @@ pub fn open_url(url: &str) {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use windows::core::{HSTRING, w};
-        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
     }
     #[cfg(not(windows))]
     {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
         if let Err(err) = std::process::Command::new(opener).arg(url).spawn() {
             log::warn!("{opener} {url}: {err}");
         }
@@ -89,7 +100,11 @@ pub fn open_url(url: &str) {
 
 fn separator(s: &str) -> bool {
     s.chars().next().is_some_and(|c| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '(' | ')' | '[' | ']' | '{' | '}')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '<' | '>' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
     })
 }
 
@@ -107,8 +122,13 @@ pub fn at(cells: &[String], col: usize) -> Option<Link> {
     if col >= cells.len() || separator(&cells[col]) {
         return None;
     }
-    let start = (0..col).rev().find(|&i| separator(&cells[i])).map_or(0, |i| i + 1);
-    let end = (col..cells.len()).find(|&i| separator(&cells[i])).unwrap_or(cells.len());
+    let start = (0..col)
+        .rev()
+        .find(|&i| separator(&cells[i]))
+        .map_or(0, |i| i + 1);
+    let end = (col..cells.len())
+        .find(|&i| separator(&cells[i]))
+        .unwrap_or(cells.len());
     let word: String = cells[start..end].concat();
     let rest: String = cells[end..].concat();
     let before: usize = cells[start..col].iter().map(String::len).sum();
@@ -135,7 +155,10 @@ pub fn at(cells: &[String], col: usize) -> Option<Link> {
     }
     nums.reverse();
     if nums.is_empty()
-        && let Some(inner) = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map(|(i, _)| i)
+        && let Some(inner) = rest
+            .strip_prefix('(')
+            .and_then(|r| r.split_once(')'))
+            .map(|(i, _)| i)
     {
         let mut parts = inner.split(',').map(|p| digits(p.trim()));
         if let Some(Some(l)) = parts.next() {
@@ -163,25 +186,47 @@ mod tests {
     }
 
     fn file(path: &str, line: Option<u32>, col: Option<u32>) -> Option<Link> {
-        Some(Link::File { path: path.into(), line, col })
+        Some(Link::File {
+            path: path.into(),
+            line,
+            col,
+        })
     }
 
     #[test]
     fn urls() {
         let c = cells("see https://example.com/a?b=1. ok");
-        assert_eq!(at(&c, 10), Some(Link::Url("https://example.com/a?b=1".into())));
+        assert_eq!(
+            at(&c, 10),
+            Some(Link::Url("https://example.com/a?b=1".into()))
+        );
         assert_eq!(at(&c, 1), None);
-        assert_eq!(at(&cells("(http://x.org/y)"), 5), Some(Link::Url("http://x.org/y".into())));
+        assert_eq!(
+            at(&cells("(http://x.org/y)"), 5),
+            Some(Link::Url("http://x.org/y".into()))
+        );
     }
 
     #[test]
     fn paths_with_lines() {
         let c = cells("  --> src/main.rs:12:5");
         assert_eq!(at(&c, 9), file("src/main.rs", Some(12), Some(5)));
-        assert_eq!(at(&cells("a.ts:40: error"), 1), file("a.ts", Some(40), None));
-        assert_eq!(at(&cells("app/a.component.ts(12,7): error"), 3), file("app/a.component.ts", Some(12), Some(7)));
-        assert_eq!(at(&cells(r"C:\me\x.rs:3"), 4), file(r"C:\me\x.rs", Some(3), None));
-        assert_eq!(at(&cells("~/notes/todo.md"), 4), file("~/notes/todo.md", None, None));
+        assert_eq!(
+            at(&cells("a.ts:40: error"), 1),
+            file("a.ts", Some(40), None)
+        );
+        assert_eq!(
+            at(&cells("app/a.component.ts(12,7): error"), 3),
+            file("app/a.component.ts", Some(12), Some(7))
+        );
+        assert_eq!(
+            at(&cells(r"C:\me\x.rs:3"), 4),
+            file(r"C:\me\x.rs", Some(3), None)
+        );
+        assert_eq!(
+            at(&cells("~/notes/todo.md"), 4),
+            file("~/notes/todo.md", None, None)
+        );
     }
 
     #[test]

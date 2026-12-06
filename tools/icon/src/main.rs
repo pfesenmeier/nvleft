@@ -14,7 +14,11 @@ fn main() {
         let tree = usvg::Tree::from_data(&svg, &usvg::Options::default()).expect("invalid SVG");
         let size = tree.size();
         let mut pixmap = tiny_skia::Pixmap::new(size.width() as u32, size.height() as u32).unwrap();
-        resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
         fs::write(output, pixmap.encode_png().unwrap()).unwrap();
         return;
     }
@@ -33,7 +37,11 @@ fn main() {
 fn render(tree: &usvg::Tree, size: u32) -> Vec<u8> {
     let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();
     let scale = size as f32 / tree.size().width();
-    resvg::render(tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    resvg::render(
+        tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
     pixmap.encode_png().unwrap()
 }
 
@@ -47,7 +55,11 @@ fn dir_entry(out: &mut Vec<u8>, size: u32, bytes: usize) {
 
 fn ico(pngs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend([0u16, 1, pngs.len() as u16].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend(
+        [0u16, 1, pngs.len() as u16]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
     let mut offset = 6 + 16 * pngs.len();
     for (size, png) in pngs {
         dir_entry(&mut out, *size, png.len());
@@ -66,7 +78,11 @@ const RT_GROUP_ICON: u16 = 14;
 fn res_entry(out: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
     out.extend((data.len() as u32).to_le_bytes());
     out.extend(32u32.to_le_bytes());
-    out.extend([0xFFFFu16, kind, 0xFFFF, id].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend(
+        [0xFFFFu16, kind, 0xFFFF, id]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
     out.extend(0u32.to_le_bytes());
     out.extend(flags.to_le_bytes());
     out.extend(0u16.to_le_bytes());
@@ -85,7 +101,11 @@ fn res(pngs: &[(u32, Vec<u8>)]) -> Vec<u8> {
         res_entry(&mut out, RT_ICON, i as u16 + 1, 0x1010, png);
     }
     let mut group = Vec::new();
-    group.extend([0u16, 1, pngs.len() as u16].iter().flat_map(|v| v.to_le_bytes()));
+    group.extend(
+        [0u16, 1, pngs.len() as u16]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
     for (i, (size, png)) in pngs.iter().enumerate() {
         dir_entry(&mut group, *size, png.len());
         group.extend((i as u16 + 1).to_le_bytes());
