@@ -1,6 +1,7 @@
 mod ext;
 mod handler;
 pub mod launch;
+mod lifecycle;
 mod login_env;
 pub mod redraw;
 mod session;
