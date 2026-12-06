@@ -827,7 +827,13 @@ mod tests {
         assert_eq!(r("/home/j/a.md", "ftp://x.org/a.png", "cachyos"), None);
         assert_eq!(
             r("/home/j/a.md", "pic.png", ""),
-            Some("/home/j/pic.png".into())
+            // No distro: a native path, joined with the platform's separator.
+            Some(
+                std::path::Path::new("/home/j")
+                    .join("pic.png")
+                    .to_string_lossy()
+                    .into_owned()
+            )
         );
     }
 
