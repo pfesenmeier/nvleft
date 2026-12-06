@@ -70,7 +70,11 @@ async fn session(
         // had a UI of this size (after :connect or :restart) sends none, so its
         // window grids are never placed and show blank. Attaching one row short
         // and then resizing makes every window move, which sends them.
-        let rows = if reattach { size.1.saturating_sub(1).max(1) } else { size.1 };
+        let rows = if reattach {
+            size.1.saturating_sub(1).max(1)
+        } else {
+            size.1
+        };
         nvim.ui_attach(size.0 as i64, rows as i64, &opts)
             .await
             .context("nvim_ui_attach failed")?;
