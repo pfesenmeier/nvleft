@@ -1,0 +1,318 @@
+// The nvim-side extensions: Lua that nvright installs in the server it is
+// attached to, and the `nvright_*` messages that Lua sends back.
+//
+// Each extension owns its Lua source, when it is installed, the names it
+// sends and how they decode into a typed event or request. The handler only
+// routes a name to its extension, and App receives `NvimEvent`s.
+//
+// Every source runs after `PRELUDE`, which owns the channel and the rule that
+// hooks survive the UI leaving: `rpc_notify` and `rpc_request` never raise
+// once the channel is gone (after :connect, or once the window has closed and
+// the server keeps running). Sources never call `vim.rpcnotify` themselves.
+
+use std::path::PathBuf;
+
+use rmpv::Value;
+
+use crate::settings::SettingsRequest;
+
+// One line, so that line numbers in Lua errors match the source file.
+const PRELUDE: &str = "local chan = ... \
+local function rpc_notify(name, ...) return pcall(vim.rpcnotify, chan, name, ...) end \
+local function rpc_request(name, ...) return pcall(vim.rpcrequest, chan, name, ...) end\n";
+
+#[derive(Debug, Clone, Copy)]
+pub struct LuaFeatures {
+    pub ui_img: bool,
+    pub multicursor: bool,
+}
+
+// A notification from an extension, decoded.
+#[derive(Debug)]
+pub enum NvimEvent {
+    Preview(crate::preview::PreviewEvent),
+    Marks(crate::scrollbar::MarksEvent),
+    Recent(crate::jumplist::RecentEvent),
+    UiImg(crate::ui_img::Event),
+    Kitty(crate::kitty::Event),
+    // Screen cells (row, col) of the extra cursors.
+    MultiCursors(Vec<(u32, u32)>),
+    // The 'mousescroll' multipliers: vertical, horizontal.
+    WheelLines(f64, f64),
+    Spawn(String),
+    // Errors in all buffers, and the lowest LSP progress percentage if any.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Badge(u64, Option<u8>),
+    Attention,
+}
+
+// A request from an extension, decoded. Nvim waits for the answer.
+#[derive(Debug)]
+pub enum NvimRequest {
+    ImageSize(PathBuf),
+    Settings(SettingsRequest),
+}
+
+pub struct Extension {
+    // For logs.
+    pub name: &'static str,
+    pub lua: &'static str,
+    pub enabled: fn(LuaFeatures) -> bool,
+    // Arguments passed to the Lua after the channel id.
+    pub args: fn() -> Vec<Value>,
+    pub notifications: &'static [&'static str],
+    pub decode: fn(&str, Vec<Value>) -> Option<NvimEvent>,
+    pub requests: &'static [&'static str],
+    pub decode_request: fn(&str, Vec<Value>) -> Option<NvimRequest>,
+}
+
+impl Extension {
+    // The defaults for an extension that is always installed and sends
+    // nothing back.
+    pub const NONE: Self = Self {
+        name: "",
+        lua: "",
+        enabled: |_| true,
+        args: Vec::new,
+        notifications: &[],
+        decode: |_, _| None,
+        requests: &[],
+        decode_request: |_, _| None,
+    };
+
+    pub fn source(&self) -> String {
+        format!("{PRELUDE}{}", self.lua)
+    }
+
+    pub fn install_args(&self, chan: i64) -> Vec<Value> {
+        let mut args = vec![Value::from(chan)];
+        args.extend((self.args)());
+        args
+    }
+}
+
+// In install order.
+pub const ALL: &[&Extension] = &[
+    &WHEEL,
+    &crate::preview::EXTENSION,
+    &MULTICURSOR,
+    &crate::scrollbar::EXTENSION,
+    &crate::distros::EXTENSION,
+    &crate::settings::EXTENSION,
+    &crate::jumplist::EXTENSION,
+    &crate::kitty::EXTENSION,
+    &DOCK,
+    &crate::ui_img::EXTENSION,
+];
+
+pub fn for_notification(name: &str) -> Option<&'static Extension> {
+    ALL.iter().copied().find(|e| e.notifications.contains(&name))
+}
+
+pub fn for_request(name: &str) -> Option<&'static Extension> {
+    ALL.iter().copied().find(|e| e.requests.contains(&name))
+}
+
+pub fn installed(features: LuaFeatures) -> impl Iterator<Item = &'static Extension> {
+    ALL.iter().copied().filter(move |e| (e.enabled)(features))
+}
+
+// Keeps the wheel multiplier on our side: Neovim gets one line per notch and
+// nvright multiplies, so fractional notches from touchpads add up.
+const WHEEL: Extension = Extension {
+    name: "wheel setup",
+    lua: include_str!("../wheel.lua"),
+    notifications: &["nvright_wheel"],
+    decode: |_, args| {
+        let n = |i: usize| args.get(i).and_then(Value::as_u64).unwrap_or(0) as f64;
+        Some(NvimEvent::WheelLines(n(0), n(1)))
+    },
+    ..Extension::NONE
+};
+
+// Draws the extra cursors of Neovim 0.13's multicursor as real cursors.
+const MULTICURSOR: Extension = Extension {
+    name: "multicursor drawing",
+    lua: include_str!("../mcursor.lua"),
+    enabled: |f| f.multicursor,
+    notifications: &["nvright_mcursors"],
+    decode: |_, args| {
+        let flat: Vec<u32> = match args.first() {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).map(|n| n as u32).collect(),
+            _ => Vec::new(),
+        };
+        let cells = flat.as_chunks::<2>().0.iter().map(|&[r, c]| (r, c)).collect();
+        Some(NvimEvent::MultiCursors(cells))
+    },
+    ..Extension::NONE
+};
+
+const DOCK: Extension = Extension {
+    name: "Dock badge",
+    lua: include_str!("../dock.lua"),
+    enabled: |_| cfg!(target_os = "macos"),
+    notifications: &["nvright_badge", "nvright_attention"],
+    decode: |name, args| match name {
+        "nvright_badge" => {
+            let n = |i: usize| args.get(i).and_then(Value::as_i64).unwrap_or(-1);
+            Some(NvimEvent::Badge(n(0).max(0) as u64, u8::try_from(n(1)).ok()))
+        }
+        _ => Some(NvimEvent::Attention),
+    },
+    ..Extension::NONE
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The names a Lua source passes to `rpc_notify` or `rpc_request`.
+    fn sent(lua: &str, call: &str) -> Vec<String> {
+        let pattern = format!("{call}('");
+        lua.match_indices(&pattern)
+            .map(|(i, _)| {
+                let rest = &lua[i + pattern.len()..];
+                rest[..rest.find('\'').unwrap()].to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_are_routed_to_one_extension() {
+        let mut seen = Vec::new();
+        for ext in ALL {
+            for name in ext.notifications.iter().chain(ext.requests) {
+                assert!(!seen.contains(name), "{name} is registered twice");
+                assert!(name.starts_with("nvright_"), "{name}");
+                seen.push(*name);
+            }
+        }
+    }
+
+    #[test]
+    fn every_name_the_lua_sends_is_registered_by_its_extension() {
+        for ext in ALL {
+            let notified = sent(ext.lua, "rpc_notify");
+            let requested = sent(ext.lua, "rpc_request");
+            for name in &notified {
+                assert!(ext.notifications.contains(&name.as_str()), "{}: {name}", ext.name);
+            }
+            for name in &requested {
+                assert!(ext.requests.contains(&name.as_str()), "{}: {name}", ext.name);
+            }
+            for name in ext.notifications {
+                assert!(notified.iter().any(|n| n == name), "{}: {name} is never sent", ext.name);
+            }
+            for name in ext.requests {
+                assert!(requested.iter().any(|n| n == name), "{}: {name} is never sent", ext.name);
+            }
+        }
+    }
+
+    #[test]
+    fn lua_goes_through_the_safe_helpers() {
+        for ext in ALL {
+            assert!(!ext.name.is_empty());
+            assert!(!ext.lua.contains("vim.rpcnotify"), "{}", ext.name);
+            assert!(!ext.lua.contains("vim.rpcrequest"), "{}", ext.name);
+            assert!(!ext.lua.contains("local chan = ..."), "{}", ext.name);
+            assert!(ext.source().starts_with(PRELUDE));
+        }
+        assert_eq!(PRELUDE.lines().count(), 1);
+    }
+
+    #[test]
+    fn features_choose_what_is_installed() {
+        let names = |ui_img, multicursor| -> Vec<&str> {
+            installed(LuaFeatures { ui_img, multicursor }).map(|e| e.name).collect()
+        };
+        let all = names(true, true);
+        let none = names(false, false);
+        assert!(all.contains(&"multicursor drawing") && all.contains(&"vim.ui.img backend"));
+        assert!(!none.contains(&"multicursor drawing") && !none.contains(&"vim.ui.img backend"));
+        assert!(none.contains(&"markdown preview"));
+    }
+
+    // Installs every extension in a headless nvim, with the id of a channel
+    // that is not there: what nvim has once the UI has left. Neither the
+    // install nor the hooks it sets off may raise. Skipped without nvim.
+    #[test]
+    fn installs_in_headless_nvim_without_a_ui() {
+        let Ok(out) = std::process::Command::new("nvim").arg("--version").output() else {
+            return eprintln!("nvim not found, skipped");
+        };
+        // The extensions use vim.uv and the LspProgress event.
+        let version = String::from_utf8_lossy(&out.stdout);
+        let minor = version
+            .strip_prefix("NVIM v0.")
+            .and_then(|v| v.split('.').next())
+            .and_then(|m| m.parse::<u32>().ok());
+        if minor.is_some_and(|m| m < 10) {
+            return eprintln!("{} is older than 0.10, skipped", version.lines().next().unwrap_or(""));
+        }
+        let dir = std::env::temp_dir().join(format!("nvright-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, ext) in ALL.iter().enumerate() {
+            let file = dir.join(format!("{i}.lua"));
+            std::fs::write(&file, ext.source()).unwrap();
+            let script = format!(
+                "lua local ok, err = pcall(function() \
+                   assert(loadfile([[{}]]))(9999, {{ 'Ubuntu' }}) \
+                   vim.o.mousescroll = 'ver:5,hor:2' \
+                   vim.cmd('edit {}') \
+                   vim.cmd('doautoall BufEnter') \
+                   vim.cmd('colorscheme default') \
+                 end) \
+                 if not ok then io.stderr:write(tostring(err)) vim.cmd('cquit 1') end",
+                file.display(),
+                file.display(),
+            );
+            let out = std::process::Command::new("nvim")
+                .args(["--headless", "--clean", "-c", &script, "-c", "qa!"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                ext.name,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_wheel() {
+        let ext = for_notification("nvright_wheel").unwrap();
+        assert!(matches!(
+            (ext.decode)("nvright_wheel", vec![3.into(), 6.into()]),
+            Some(NvimEvent::WheelLines(3.0, 6.0))
+        ));
+    }
+
+    #[test]
+    fn decodes_multicursors() {
+        let ext = for_notification("nvright_mcursors").unwrap();
+        let flat = Value::Array(vec![1.into(), 2.into(), 5.into(), 0.into(), 9.into()]);
+        let Some(NvimEvent::MultiCursors(cells)) = (ext.decode)("nvright_mcursors", vec![flat])
+        else {
+            panic!()
+        };
+        assert_eq!(cells, [(1, 2), (5, 0)]);
+    }
+
+    #[test]
+    fn decodes_badge() {
+        let ext = for_notification("nvright_badge").unwrap();
+        let badge = |args: Vec<Value>| match (ext.decode)("nvright_badge", args) {
+            Some(NvimEvent::Badge(errors, percent)) => (errors, percent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(badge(vec![4.into(), 30.into()]), (4, Some(30)));
+        assert_eq!(badge(vec![0.into(), (-1).into()]), (0, None));
+        assert!(matches!(
+            (ext.decode)("nvright_attention", vec![]),
+            Some(NvimEvent::Attention)
+        ));
+    }
+}

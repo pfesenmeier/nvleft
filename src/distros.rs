@@ -1,7 +1,24 @@
-pub const LUA: &str = r#"
-local chan = ...
+use rmpv::Value;
+
+use crate::nvim::{Extension, NvimEvent};
+
+// :NvrightNew, which opens a new window, in a WSL distro on Windows.
+pub const EXTENSION: Extension = Extension {
+    name: ":NvrightNew",
+    lua: LUA,
+    args: || vec![Value::Array(installed().into_iter().map(Value::from).collect())],
+    notifications: &["nvright_spawn"],
+    decode: |_, args| {
+        let distro = args.first().and_then(Value::as_str).unwrap_or_default();
+        Some(NvimEvent::Spawn(distro.to_string()))
+    },
+    ..Extension::NONE
+};
+
+const LUA: &str = r#"
+vim.g.nvright_distros = select(2, ...)
 local function spawn(distro)
-  pcall(vim.rpcnotify, chan, 'nvright_spawn', distro)
+  rpc_notify('nvright_spawn', distro)
 end
 _G.nvright_new = function(distro)
   local list = vim.g.nvright_distros or {}

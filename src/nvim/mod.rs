@@ -1,3 +1,4 @@
+mod ext;
 mod handler;
 pub mod launch;
 mod login_env;
@@ -7,7 +8,8 @@ mod session;
 pub use login_env::{
     CHILD as CHILD_ENV, get as login_env, prefetch as prefetch_login_env, take_child_flag,
 };
-pub use session::{LuaFeatures, run};
+pub use ext::{Extension, LuaFeatures, NvimEvent, NvimRequest};
+pub use session::run;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NvimCommand {

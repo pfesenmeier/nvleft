@@ -2,7 +2,15 @@ use std::collections::BTreeMap;
 
 use rmpv::Value;
 
-pub const LUA: &str = include_str!("ui_img.lua");
+// A backend for Neovim 0.13's vim.ui.img.
+pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
+    name: "vim.ui.img backend",
+    lua: include_str!("ui_img.lua"),
+    enabled: |f| f.ui_img,
+    notifications: &["nvright_img"],
+    decode: |_, args| parse_notification(args).map(crate::nvim::NvimEvent::UiImg),
+    ..crate::nvim::Extension::NONE
+};
 
 const MAX_BOX: u32 = 2000;
 

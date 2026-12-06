@@ -1,4 +1,3 @@
-local chan = ...
 if vim.fn.has('nvim-0.13') == 0 then
   return
 end
@@ -45,7 +44,7 @@ local function send()
   local key = table.concat(out, ',')
   if key ~= last then
     last = key
-    pcall(vim.rpcnotify, chan, 'nvright_mcursors', out)
+    rpc_notify('nvright_mcursors', out)
   end
 end
 

@@ -1,4 +1,3 @@
-local chan = ...
 local distro = vim.env.WSL_DISTRO_NAME or ''
 
 vim.env.SNACKS_KITTY = '1'
@@ -20,7 +19,7 @@ end
 local function patch(m)
   m.size = size
   m.write = function(data)
-    pcall(vim.rpcnotify, chan, 'nvright_kitty', 'data', data)
+    rpc_notify('nvright_kitty', 'data', data)
   end
   m._terminal = { terminal = 'nvright', version = '' }
 end
@@ -35,7 +34,7 @@ local function patch_convert(m)
     if m.is_uri(c.src) or not decoded[ft] then
       return c
     end
-    local ok, size = pcall(vim.rpcrequest, chan, 'nvright_image_size', c.src, distro)
+    local ok, size = rpc_request('nvright_image_size', c.src, distro)
     if not ok or type(size) ~= 'table' then
       return c
     end
@@ -68,4 +67,4 @@ end
 hook('snacks.image.terminal', patch)
 hook('snacks.image.convert', patch_convert)
 
-pcall(vim.rpcnotify, chan, 'nvright_kitty', 'distro', distro)
+rpc_notify('nvright_kitty', 'distro', distro)

@@ -1,4 +1,3 @@
-local chan = ...
 local api = vim.api
 
 local M = { open = false, buf = nil, dirty = false, timer = nil, attached = {} }
@@ -7,7 +6,7 @@ _G.nvright_preview = M
 local DEBOUNCE = 30
 
 local function notify(kind, data)
-  pcall(vim.rpcnotify, chan, 'nvright_md', kind, data)
+  rpc_notify('nvright_md', kind, data)
 end
 
 local function is_markdown(buf)

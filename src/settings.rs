@@ -2,8 +2,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use rmpv::Value;
+
 use crate::config::{Config, Ime};
 use crate::input::OptionAsAlt;
+use crate::nvim::{Extension, NvimRequest};
 use crate::renderer::raster::Antialias;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -400,10 +403,38 @@ pub fn save(file: &Path, opt: &Opt, value: &str) -> Result<()> {
     std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))
 }
 
-pub const LUA: &str = r#"
-local chan = ...
+// :Nvright, which lists and sets these options from Neovim.
+pub const EXTENSION: Extension = Extension {
+    name: ":Nvright",
+    lua: LUA,
+    requests: &["nvright_settings", "nvright_set"],
+    decode_request: |name, args| {
+        let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(NvimRequest::Settings(match name {
+            "nvright_settings" => SettingsRequest::List,
+            _ => SettingsRequest::Set {
+                name: arg(0),
+                value: arg(1),
+                distro: arg(2),
+            },
+        }))
+    },
+    ..Extension::NONE
+};
+
+#[derive(Debug, PartialEq)]
+pub enum SettingsRequest {
+    List,
+    Set {
+        name: String,
+        value: String,
+        distro: String,
+    },
+}
+
+const LUA: &str = r#"
 local function list()
-  local ok, l = pcall(vim.rpcrequest, chan, 'nvright_settings')
+  local ok, l = rpc_request('nvright_settings')
   return ok and l or {}
 end
 local function find(name)
@@ -418,7 +449,7 @@ local function set(name, value)
   if o and o.kind == 'path' and value ~= '' and not value:match('^%a:[\\/]') and not value:match('^\\\\') then
     value = vim.fn.fnamemodify(vim.fn.expand(value), ':p')
   end
-  local ok, res = pcall(vim.rpcrequest, chan, 'nvright_set', name, value, vim.env.WSL_DISTRO_NAME or '')
+  local ok, res = rpc_request('nvright_set', name, value, vim.env.WSL_DISTRO_NAME or '')
   if not ok then
     return vim.notify('nvright: ' .. tostring(res), vim.log.levels.ERROR)
   end
@@ -502,6 +533,23 @@ end, {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_requests() {
+        let decode = |name, args| match (EXTENSION.decode_request)(name, args) {
+            Some(NvimRequest::Settings(request)) => request,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(decode("nvright_settings", vec![]), SettingsRequest::List);
+        assert_eq!(
+            decode("nvright_set", vec!["blur".into(), "true".into(), "Ubuntu".into()]),
+            SettingsRequest::Set {
+                name: "blur".into(),
+                value: "true".into(),
+                distro: "Ubuntu".into(),
+            }
+        );
+    }
 
     #[test]
     fn toml_lines() {

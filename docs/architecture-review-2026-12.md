@@ -19,7 +19,7 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | # | Candidate | Strength | Status |
 |---|---|---|---|
 | 0 | Bug: `:Nvright set ui-img` / `multicursor` | — | fixed by 2 |
-| 1 | One module per nvim-side extension | Strong | not started |
+| 1 | One module per nvim-side extension | Strong | done |
 | 2 | One option registry | Strong (top pick) | done |
 | 3 | One image residency module | Strong | not started |
 | 4 | Pointer routing out of App | Strong | not started |
@@ -64,6 +64,13 @@ Quick fix: add the two keys to the list. The fix that stops this class of bug is
 - for each extension, "notification args in → event out"
 - every registered extension has a handler
 - optionally, a headless-nvim test that each hook installs and survives detach
+
+**Outcome:** `nvim/ext.rs` holds the `Extension` descriptor and the registry `ext::ALL`, in install order. Each extension states its name, its Lua, when it is installed (`enabled`, from `LuaFeatures`), extra install arguments, the notification and request names it sends, and how those decode into a `NvimEvent` or `NvimRequest`. The extensions with a module of their own declare `EXTENSION` there: `preview`, `scrollbar`, `jumplist`, `ui_img`, `kitty`, `distros` and `settings`. The wheel, multicursor and Dock extensions are declared in `ext.rs`, and the wheel Lua moved to `wheel.lua`.
+- Every source runs after a one-line prelude that owns the channel and defines `rpc_notify` and `rpc_request`, which are `pcall`-wrapped. Sources no longer call `vim.rpcnotify` themselves. Line numbers in Lua errors still match the files.
+- `install_lua` is a loop over `ext::installed`. `g:nvright_distros` is now set by the `:NvrightNew` Lua from an install argument, not by a separate `set_var`.
+- `handle_notify` and `handle_request` look the name up and route it. They match on names only for `redraw` and `nvim_error_event`.
+- The 11 per-feature `UserEvent` variants became one, `UserEvent::Nvim(NvimEvent)`, handled in `App::on_nvim`. `SettingsRequest` moved to `settings.rs`.
+- Tests in `nvim::ext::tests`: each name is routed to exactly one extension; every name a Lua source sends is registered by that extension, and every registered name is sent; no source bypasses the helpers; features pick what is installed; decoding for the wheel, multicursors and badge. `kitty` and `settings` have their own decode tests. `installs_in_headless_nvim_without_a_ui` loads every extension in `nvim --headless` with a channel id that is not there. It is skipped when `nvim` is missing or older than 0.10.
 
 ## 2. One option registry (Strong, top pick)
 
@@ -192,4 +199,5 @@ There is no `GLOSSARY.md` yet. These terms come from the code; promote them when
 - **ui.img**: images from Neovim 0.13's `vim.ui.img`.
 - **wallpaper**: the background image under the text.
 - **jump list / recent**: recent files in the OS jump list or Dock.
+- **extension**: an entry in `nvim::ext::ALL`, nvim-side Lua plus the decoding of what it sends.
 - **Nvright option**: an entry in `settings::OPTIONS`, editable live with `:Nvright`.
