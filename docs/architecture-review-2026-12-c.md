@@ -6,11 +6,11 @@ A third survey, made at `d6a8852`, after the [data modeling audit](data-modeling
 
 | # | Candidate | Strength | Status |
 |---|---|---|---|
-| 8 | Bug: a full atlas crashes the renderer (from the second review) | — | not started, still present |
+| 8 | Bug: a full atlas crashes the renderer (from the second review) | — | done (see the second review); with 5, the frame plan leaves out rows missing from the cache, and the test it asked for is in `renderer::plan::tests` |
 | 14 | Bug: preview links don't open on macOS, and ignore `--hidden` | — | done |
 | 15 | Desktop side effects behind one port, with a quiet adapter for `--hidden` | Strong (top pick) | done |
 | 16 | The server's file system as one session value | Worth doing | not started |
-| 17 | The renderer's cache keys as values | Worth exploring (do with 5) | not started |
+| 17 | The renderer's cache keys as values | Worth exploring (do with 5) | done, with 5 |
 | 18 | Which server an event or command belongs to | Speculative | not started |
 
 Update this table as candidates are taken, rejected or done.
@@ -19,7 +19,7 @@ Status of the earlier candidates that are still open:
 
 | # | Candidate | Status now |
 |---|---|---|
-| 5 | Frame plan separate from GPU submission | not started. The audit's `Scene`, `Style`, `Motion` and `Drawn` are the first step it asked for. |
+| 5 | Frame plan separate from GPU submission | done, with 17. See the outcome under 17. |
 | 11 | Frame pacing as a pure policy | partly done: `pacing::Pacing::frame_due` and `reveal::Reveal` are pure and tested. Starting and stopping the vsync thread is still in the `RedrawRequested` arm. |
 | 12 | Typed calls into nvim | not started. Still 13 `NvimCommand::Lua` sites in `app.rs`. |
 | 13 | GUI overlays out of `EditorState` | done by the audit (`editor::Overlays`). |
@@ -179,6 +179,13 @@ Adding an input means finding which of the three to use. The audit made `Look` a
 **Tests:** only once candidate 5 separates the frame plan from the GPU; for example, "a row drawn before a wallpaper was set is drawn again after".
 
 By the deletion test this is weak alone, which is why it should go with 5.
+
+**Outcome (with candidate 5):**
+- `renderer/plan.rs` holds `Planner`, the frame plan. It owns `Style`, `Motion` (the cursor, scrolls, fades, slides, opening floats, the backdrop), the scrollbar fades and `Drawn`. `Planner::plan` takes an `Input` (the editor state and overlays, the draw order, the changes, the drawn rows, the cell metrics, the screen size, the prepared preview, UI pictures and preedit, when the wallpaper was set, and the time) and returns what to draw, with `animating`. It needs no GPU.
+- `Renderer::render` is now three steps: `prepare` builds the rows, the preview and the pictures into the atlas (again after clearing it if it was full), `Planner::plan`, then upload and draw. The preedit is built into the atlas in `prepare_preedit` and placed at the cursor by the plan.
+- `renderer/rows.rs` holds `RowCache`, keyed by `RowKey { rev, atlas, images, default_bg }`, and `PreviewKey` in place of the tuple. The atlas has an `epoch` that moves on each `clear`, so a font or scale change needs no other invalidation. `clear_wallpaper` and `set_wallpaper` no longer clear the row cache: the wallpaper reaches a row only through `default_bg`, which is in the key (`paints_default_bg`). The image store's revision now only decides when the atlas drops dead pictures.
+- Each attempt at building a frame is a pass of the cache: only rows built or confirmed in the current pass are given to the plan. A row built against an atlas that was then cleared, or one whose build failed, is left out of the frame. This replaces `cover_missing_rows` from bug 8's fix: the plan draws an empty row for a row that isn't ready. `prepare` keeps that fix's other half, running each of its steps even if one before failed.
+- Tests in `renderer::plan::tests` step a fake clock: an opening float fades in and `animating` turns false; a float opening at the cursor is not animated; a slide's offset ends at zero; a frame with no drawn rows (the atlas was full) is planned without a panic, and the next scroll animates from it. `renderer::rows::tests`: a row is built again only when its key changes; a row drawn before a wallpaper was set is drawn again after; only rows of the current pass are given out; a failed build is not.
 
 ## 18. Which server an event or command belongs to (Speculative)
 
