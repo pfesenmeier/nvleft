@@ -43,10 +43,12 @@ async fn session(
     let mut cmd = launch::command(launch);
     let mut size = (cols, rows);
     let mut restarted = false;
+    let mut reattach = false;
     loop {
         log::info!("starting: {:?}", cmd.as_std());
         let restart = Arc::new(Mutex::new(None));
-        let handler = RedrawHandler::new(proxy.clone(), started, restart.clone());
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let handler = RedrawHandler::new(proxy.clone(), started, restart.clone(), connected.clone());
         let (nvim, mut io, mut child) = new_child_cmd(&mut cmd, handler)
             .await
             .with_context(|| format!("cannot start {:?}", cmd.as_std().get_program()))?;
@@ -59,21 +61,37 @@ async fn session(
         opts.set_rgb(true)
             .set_linegrid_external(true)
             .set_multigrid_external(multigrid);
-        nvim.ui_attach(size.0 as i64, size.1 as i64, &opts)
+        // Neovim only sends win_pos when a window moves. A server that already
+        // had a UI of this size (after :connect or :restart) sends none, so its
+        // window grids are never placed and show blank. Attaching one row short
+        // and then resizing makes every window move, which sends them.
+        let rows = if reattach { size.1.saturating_sub(1).max(1) } else { size.1 };
+        nvim.ui_attach(size.0 as i64, rows as i64, &opts)
             .await
             .context("nvim_ui_attach failed")?;
+        if rows != size.1
+            && let Err(err) = nvim.ui_try_resize(size.0 as i64, size.1 as i64).await
+        {
+            log::warn!("cannot resize after attaching: {err}");
+        }
         log::info!("ui_attach done after {:?}", started.elapsed());
         tokio::spawn(install_lua(nvim.clone(), lua));
         if restarted && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await {
             log::warn!(":restart: cannot tie the server to the window: {err}");
         }
 
+        let mut connecting = false;
         let io_result = {
             let commands_done = command_loop(nvim.clone(), &mut commands, &mut size);
             tokio::pin!(commands_done);
             tokio::select! {
                 result = &mut io => result,
                 () = &mut commands_done => (&mut io).await,
+                () = connected.notified() => {
+                    connecting = true;
+                    io.abort();
+                    Ok(Ok(()))
+                }
             }
         };
         drop(nvim);
@@ -83,13 +101,20 @@ async fn session(
             Ok(Err(err)) => log::warn!("RPC loop ended with an error: {err}"),
             Err(err) => log::warn!("RPC task aborted: {err}"),
         }
+        // After :connect the old server keeps the channel open. Ending our end
+        // (the bridge, or an embedded nvim that cannot live without us) is
+        // all it takes; a server with its own --listen keeps running.
+        if connecting {
+            let _ = child.kill().await;
+        }
         let status = child.wait().await.context("waiting for the nvim process")?;
-        let Some(addr) = restart.lock().unwrap().take() else {
+        let Some((addr, tie)) = restart.lock().unwrap().take() else {
             return Ok(format!("nvim exited ({status})"));
         };
         cmd = launch::bridge_command(launch, &addr)
             .context(":restart: cannot write the bridge script")?;
-        restarted = true;
+        restarted = tie;
+        reattach = true;
         let _ = proxy.send_event(UserEvent::NvimRestarted);
     }
 }
@@ -122,12 +147,14 @@ local function sync()
   local s = vim.o.mousescroll
   local ver = tonumber(s:match('ver:(%d+)')) or 3
   local hor = tonumber(s:match('hor:(%d+)')) or 6
-  vim.rpcnotify(chan, 'nvright_wheel', ver, hor)
+  pcall(vim.rpcnotify, chan, 'nvright_wheel', ver, hor)
   busy = true
   vim.o.mousescroll = 'ver:1,hor:1'
   busy = false
 end
+-- Cleared on every attach, so a server revisited after :connect keeps one copy.
 vim.api.nvim_create_autocmd('OptionSet', {
+  group = vim.api.nvim_create_augroup('nvright_wheel', { clear = true }),
   pattern = 'mousescroll',
   desc = 'nvright: wheel multiplier',
   callback = sync,

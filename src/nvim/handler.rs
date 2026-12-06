@@ -18,14 +18,16 @@ pub struct RedrawHandler {
     proxy: EventLoopProxy<UserEvent>,
     started: Instant,
     first_flush: Arc<std::sync::Once>,
-    restart: Arc<Mutex<Option<String>>>,
+    restart: Arc<Mutex<Option<(String, bool)>>>,
+    connected: Arc<tokio::sync::Notify>,
 }
 
 impl RedrawHandler {
     pub fn new(
         proxy: EventLoopProxy<UserEvent>,
         started: Instant,
-        restart: Arc<Mutex<Option<String>>>,
+        restart: Arc<Mutex<Option<(String, bool)>>>,
+        connected: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             pending: Arc::default(),
@@ -33,6 +35,7 @@ impl RedrawHandler {
             started,
             first_flush: Arc::new(std::sync::Once::new()),
             restart,
+            connected,
         }
     }
 
@@ -41,9 +44,21 @@ impl RedrawHandler {
         let mut scan_from = pending.len();
         parse_redraw(args, &mut pending);
         for event in &pending[scan_from..] {
-            if let RedrawEvent::Restart(addr) = event {
-                log::info!(":restart: new server at {addr}");
-                *self.restart.lock().unwrap() = Some(addr.clone());
+            // :restart starts a server for this window, so it is tied to the window.
+            // :connect goes to a server that lives on its own, so it is not.
+            match event {
+                RedrawEvent::Restart(addr) => {
+                    log::info!(":restart: new server at {addr}");
+                    *self.restart.lock().unwrap() = Some((addr.clone(), true));
+                }
+                RedrawEvent::Connect(addr) => {
+                    log::info!(":connect: server at {addr}");
+                    *self.restart.lock().unwrap() = Some((addr.clone(), false));
+                    // The old server only detaches the UI, it does not close the
+                    // channel, so the session has to be told to move on.
+                    self.connected.notify_one();
+                }
+                _ => {}
             }
         }
 
