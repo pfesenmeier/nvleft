@@ -9,8 +9,8 @@ use tokio::process::ChildStderr;
 use tokio::sync::mpsc::UnboundedReceiver;
 use winit::event_loop::EventLoopProxy;
 
-use super::handler::{Handoff, NextServer, RedrawHandler, Writer};
 use super::ext::{self, LuaFeatures};
+use super::handler::{Handoff, NextServer, RedrawHandler, Writer};
 use super::launch;
 use super::{NvimCommand, coalesce};
 use crate::app::UserEvent;
@@ -84,8 +84,7 @@ async fn session(
         // window only leaves it, as `nvim --remote-ui` does.
         let leave_on_quit = bridged && !tie_to_gui;
         let outcome = {
-            let commands_done =
-                command_loop(nvim.clone(), &mut commands, &mut size, leave_on_quit);
+            let commands_done = command_loop(nvim.clone(), &mut commands, &mut size, leave_on_quit);
             tokio::pin!(commands_done);
             tokio::select! {
                 result = &mut io => Outcome::Exited(result),
@@ -203,8 +202,7 @@ fn terminate(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-const UNTIE_FROM_GUI: &str =
-    "pcall(vim.api.nvim_del_augroup_by_name, 'nvright_exit_with_gui')";
+const UNTIE_FROM_GUI: &str = "pcall(vim.api.nvim_del_augroup_by_name, 'nvright_exit_with_gui')";
 
 // For the server this window starts. It exits by itself when its stdio
 // closes, except after :connect, where Neovim closes that channel and keeps
@@ -249,7 +247,6 @@ vim.api.nvim_create_autocmd('UILeave', {
   end,
 })
 "#;
-
 
 async fn install_lua(nvim: nvim_rs::Neovim<Writer>, features: LuaFeatures) {
     let id = match nvim.get_chan_info(0).await {
@@ -331,7 +328,9 @@ async fn execute(nvim: &nvim_rs::Neovim<Writer>, cmd: NvimCommand) {
                 )
                 .await
             }
-            NvimCommand::Resize { cols, rows } => nvim.ui_try_resize(cols as i64, rows as i64).await,
+            NvimCommand::Resize { cols, rows } => {
+                nvim.ui_try_resize(cols as i64, rows as i64).await
+            }
             NvimCommand::Focus(gained) => nvim.ui_set_focus(gained).await,
             NvimCommand::Paste(text) => nvim.paste(&text, true, -1).await.map(drop),
             NvimCommand::Lua(code, args) => nvim.exec_lua(&code, args).await.map(drop),
@@ -339,10 +338,7 @@ async fn execute(nvim: &nvim_rs::Neovim<Writer>, cmd: NvimCommand) {
         };
         let elapsed = started.elapsed();
         if elapsed > SLOW_RESPONSE {
-            log::warn!(
-                "slow nvim reply to {what}: {} ms",
-                elapsed.as_millis()
-            );
+            log::warn!("slow nvim reply to {what}: {} ms", elapsed.as_millis());
         }
         match result {
             Err(err) if what == "confirm qa" => log::debug!("{what}: {err}"),
@@ -350,7 +346,10 @@ async fn execute(nvim: &nvim_rs::Neovim<Writer>, cmd: NvimCommand) {
             Ok(()) => {}
         }
     });
-    if tokio::time::timeout(SLOW_RESPONSE, &mut request).await.is_err() {
+    if tokio::time::timeout(SLOW_RESPONSE, &mut request)
+        .await
+        .is_err()
+    {
         // log::debug!("not waiting for nvim any longer");
         tokio::spawn(request);
     }

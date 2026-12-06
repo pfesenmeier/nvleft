@@ -24,7 +24,11 @@ fn system_alias(name: &str) -> Option<&'static str> {
 
 // Logical pixels per point. Windows lays out text at 96 dpi, macOS at 72,
 // so 12pt matches what other apps on the same system show.
-pub const PX_PER_PT: f32 = if cfg!(target_os = "macos") { 1.0 } else { 96.0 / 72.0 };
+pub const PX_PER_PT: f32 = if cfg!(target_os = "macos") {
+    1.0
+} else {
+    96.0 / 72.0
+};
 const DEFAULT_SIZE_PT: f32 = 12.0;
 const SHAPE_CACHE_LIMIT: usize = 50_000;
 

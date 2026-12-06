@@ -83,13 +83,19 @@ fn load(system: &FontSystem, id: ID) -> Option<Face> {
     let descriptor = match source {
         Source::File(path) | Source::SharedFile(path, _) => {
             let url = CFURL::from_path(&path, false)?;
-            let array = unsafe { CTFontManagerCreateFontDescriptorsFromURL(url.as_concrete_TypeRef()) };
+            let array =
+                unsafe { CTFontManagerCreateFontDescriptorsFromURL(url.as_concrete_TypeRef()) };
             if array.is_null() {
                 return None;
             }
-            let array: CFArray<CTFontDescriptor> = unsafe { CFArray::wrap_under_create_rule(array) };
+            let array: CFArray<CTFontDescriptor> =
+                unsafe { CFArray::wrap_under_create_rule(array) };
             let item = array.get(index as isize)?;
-            unsafe { CTFontDescriptor::wrap_under_get_rule(item.as_concrete_TypeRef() as CTFontDescriptorRef) }
+            unsafe {
+                CTFontDescriptor::wrap_under_get_rule(
+                    item.as_concrete_TypeRef() as CTFontDescriptorRef
+                )
+            }
         }
         Source::Binary(data) if index == 0 => {
             core_text::font_manager::create_font_descriptor(data.as_ref().as_ref()).ok()?
@@ -98,7 +104,10 @@ fn load(system: &FontSystem, id: ID) -> Option<Face> {
     };
     let font = core_text::font::new_from_descriptor(&descriptor, 1.0);
     if font.symbolic_traits() & kCTFontColorGlyphsTrait != 0 {
-        log::debug!("Core Text: {} has color glyphs, drawn by swash", font.postscript_name());
+        log::debug!(
+            "Core Text: {} has color glyphs, drawn by swash",
+            font.postscript_name()
+        );
         return None;
     }
     Some(Face {
@@ -130,7 +139,10 @@ fn draw(font: &CTFont, key: CacheKey, smoothing: bool) -> Option<RasterGlyph> {
         &CGColorSpace::create_device_rgb(),
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
     );
-    let all = CGRect::new(&CGPoint::new(0.0, 0.0), &CGSize::new(width as f64, height as f64));
+    let all = CGRect::new(
+        &CGPoint::new(0.0, 0.0),
+        &CGSize::new(width as f64, height as f64),
+    );
     context.set_rgb_fill_color(0.0, 0.0, 0.0, 1.0);
     context.fill_rect(all);
     context.set_allows_antialiasing(true);

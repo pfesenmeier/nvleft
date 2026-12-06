@@ -130,7 +130,9 @@ extern "C" fn menu_action(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
         return;
     };
     let tag = unsafe { item.tag() };
-    if let Some(&(_, _, _, Item::Ours(action))) = usize::try_from(tag).ok().and_then(|i| ITEMS.get(i)) {
+    if let Some(&(_, _, _, Item::Ours(action))) =
+        usize::try_from(tag).ok().and_then(|i| ITEMS.get(i))
+    {
         send(UserEvent::Menu(action));
     }
 }
@@ -151,37 +153,132 @@ const CTRL: u8 = 8;
 
 // (menu, title, key equivalent with modifiers, action). The index is the item's tag.
 const ITEMS: &[(&str, &str, (&str, u8), Item)] = &[
-    ("nvright", "About nvright", ("", 0), Item::AppKit("orderFrontStandardAboutPanel:")),
+    (
+        "nvright",
+        "About nvright",
+        ("", 0),
+        Item::AppKit("orderFrontStandardAboutPanel:"),
+    ),
     ("nvright", "", ("", 0), Item::Separator),
-    ("nvright", "Settings…", (",", CMD), Item::Ours(MenuAction::Settings)),
+    (
+        "nvright",
+        "Settings…",
+        (",", CMD),
+        Item::Ours(MenuAction::Settings),
+    ),
     ("nvright", "", ("", 0), Item::Separator),
     ("nvright", "Services", ("", 0), Item::Services),
     ("nvright", "", ("", 0), Item::Separator),
     ("nvright", "Hide nvright", ("h", CMD), Item::AppKit("hide:")),
-    ("nvright", "Hide Others", ("h", CMD | OPTION), Item::AppKit("hideOtherApplications:")),
-    ("nvright", "Show All", ("", 0), Item::AppKit("unhideAllApplications:")),
+    (
+        "nvright",
+        "Hide Others",
+        ("h", CMD | OPTION),
+        Item::AppKit("hideOtherApplications:"),
+    ),
+    (
+        "nvright",
+        "Show All",
+        ("", 0),
+        Item::AppKit("unhideAllApplications:"),
+    ),
     ("nvright", "", ("", 0), Item::Separator),
-    ("nvright", "Quit nvright", ("q", CMD), Item::AppKit("terminate:")),
-    ("File", "New Window", ("n", CMD), Item::Ours(MenuAction::NewWindow)),
+    (
+        "nvright",
+        "Quit nvright",
+        ("q", CMD),
+        Item::AppKit("terminate:"),
+    ),
+    (
+        "File",
+        "New Window",
+        ("n", CMD),
+        Item::Ours(MenuAction::NewWindow),
+    ),
     ("File", "", ("", 0), Item::Separator),
-    ("File", "Save", ("s", CMD), Item::Ours(MenuAction::Keys("<D-s>"))),
-    ("Edit", "Undo", ("z", CMD), Item::Ours(MenuAction::Keys("<D-z>"))),
-    ("Edit", "Redo", ("z", CMD | SHIFT), Item::Ours(MenuAction::Keys("<D-Z>"))),
+    (
+        "File",
+        "Save",
+        ("s", CMD),
+        Item::Ours(MenuAction::Keys("<D-s>")),
+    ),
+    (
+        "Edit",
+        "Undo",
+        ("z", CMD),
+        Item::Ours(MenuAction::Keys("<D-z>")),
+    ),
+    (
+        "Edit",
+        "Redo",
+        ("z", CMD | SHIFT),
+        Item::Ours(MenuAction::Keys("<D-Z>")),
+    ),
     ("Edit", "", ("", 0), Item::Separator),
-    ("Edit", "Cut", ("x", CMD), Item::Ours(MenuAction::Keys("<D-x>"))),
-    ("Edit", "Copy", ("c", CMD), Item::Ours(MenuAction::Keys("<D-c>"))),
+    (
+        "Edit",
+        "Cut",
+        ("x", CMD),
+        Item::Ours(MenuAction::Keys("<D-x>")),
+    ),
+    (
+        "Edit",
+        "Copy",
+        ("c", CMD),
+        Item::Ours(MenuAction::Keys("<D-c>")),
+    ),
     ("Edit", "Paste", ("v", CMD), Item::Ours(MenuAction::Paste)),
-    ("Edit", "Select All", ("a", CMD), Item::Ours(MenuAction::Keys("<D-a>"))),
-    ("View", "Markdown Preview", ("m", CMD | SHIFT), Item::Ours(MenuAction::Preview)),
+    (
+        "Edit",
+        "Select All",
+        ("a", CMD),
+        Item::Ours(MenuAction::Keys("<D-a>")),
+    ),
+    (
+        "View",
+        "Markdown Preview",
+        ("m", CMD | SHIFT),
+        Item::Ours(MenuAction::Preview),
+    ),
     ("View", "", ("", 0), Item::Separator),
-    ("View", "Actual Size", ("0", CMD), Item::Ours(MenuAction::ZoomReset)),
-    ("View", "Zoom In", ("=", CMD), Item::Ours(MenuAction::ZoomIn)),
-    ("View", "Zoom Out", ("-", CMD), Item::Ours(MenuAction::ZoomOut)),
-    ("Window", "Minimize", ("m", CMD), Item::AppKit("performMiniaturize:")),
+    (
+        "View",
+        "Actual Size",
+        ("0", CMD),
+        Item::Ours(MenuAction::ZoomReset),
+    ),
+    (
+        "View",
+        "Zoom In",
+        ("=", CMD),
+        Item::Ours(MenuAction::ZoomIn),
+    ),
+    (
+        "View",
+        "Zoom Out",
+        ("-", CMD),
+        Item::Ours(MenuAction::ZoomOut),
+    ),
+    (
+        "Window",
+        "Minimize",
+        ("m", CMD),
+        Item::AppKit("performMiniaturize:"),
+    ),
     ("Window", "Zoom", ("", 0), Item::AppKit("performZoom:")),
-    ("Window", "Enter Full Screen", ("f", CMD | CTRL), Item::AppKit("toggleFullScreen:")),
+    (
+        "Window",
+        "Enter Full Screen",
+        ("f", CMD | CTRL),
+        Item::AppKit("toggleFullScreen:"),
+    ),
     ("Window", "", ("", 0), Item::Separator),
-    ("Window", "Bring All to Front", ("", 0), Item::AppKit("arrangeInFront:")),
+    (
+        "Window",
+        "Bring All to Front",
+        ("", 0),
+        Item::AppKit("arrangeInFront:"),
+    ),
 ];
 
 // Builds the menu bar. Call once the app has finished launching.
@@ -194,7 +291,8 @@ pub fn set_menu() {
     let mut current: Option<(&str, Retained<NSMenu>)> = None;
     for (tag, &(menu_name, title, (key, mods), item)) in ITEMS.iter().enumerate() {
         if current.as_ref().is_none_or(|(name, _)| *name != menu_name) {
-            let menu = unsafe { NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(menu_name)) };
+            let menu =
+                unsafe { NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(menu_name)) };
             let holder = NSMenuItem::new(mtm);
             holder.setSubmenu(Some(&menu));
             bar.addItem(&holder);
@@ -228,7 +326,12 @@ pub fn set_menu() {
     app.setMainMenu(Some(&bar));
 }
 
-fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str) -> Retained<NSMenuItem> {
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Option<Sel>,
+    key: &str,
+) -> Retained<NSMenuItem> {
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
@@ -274,7 +377,9 @@ pub fn set_titlebar(window: &winit::window::Window, rgb: Option<u32>) {
     let color = match rgb {
         Some(rgb) => {
             let c = |shift: u32| ((rgb >> shift) & 0xff) as f64 / 255.0;
-            unsafe { objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.0) }
+            unsafe {
+                objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.0)
+            }
         }
         None => unsafe { objc2_app_kit::NSColor::windowBackgroundColor() },
     };

@@ -91,10 +91,13 @@ pub fn bridge_command(launch: &NvimLaunch, addr: &str) -> Option<Command> {
         cmd.arg("-e");
         cmd
     } else if cfg!(windows) {
-        let script = std::env::temp_dir().join(format!("nvright-bridge-{}.lua", std::process::id()));
+        let script =
+            std::env::temp_dir().join(format!("nvright-bridge-{}.lua", std::process::id()));
         std::fs::write(&script, BRIDGE).ok()?;
         let mut cmd = Command::new(&launch.nvim);
-        cmd.args(["--clean", "--headless", "-l"]).arg(script).arg(addr);
+        cmd.args(["--clean", "--headless", "-l"])
+            .arg(script)
+            .arg(addr);
         return Some(finish(cmd));
     } else {
         let mut cmd = Command::new("sh");
@@ -249,7 +252,10 @@ mod tests {
     #[test]
     fn dropped_paths() {
         let wsl = NvimLaunch::default();
-        assert_eq!(nvim_path(&wsl, r"C:\Users\me\a b.txt"), "/mnt/c/Users/me/a b.txt");
+        assert_eq!(
+            nvim_path(&wsl, r"C:\Users\me\a b.txt"),
+            "/mnt/c/Users/me/a b.txt"
+        );
         assert_eq!(
             nvim_path(&wsl, r"\\wsl.localhost\cachyos\home\me\x.rs"),
             "/home/me/x.rs"

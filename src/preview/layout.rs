@@ -342,8 +342,10 @@ impl Layout<'_> {
                                 .cloned()
                                 .collect();
                             self.y += self.text(&words, x, self.y, width, style) + gap;
-                            let images: Vec<&Span> =
-                                line.iter().filter(|s| !matches!(s, Span::Text(..))).collect();
+                            let images: Vec<&Span> = line
+                                .iter()
+                                .filter(|s| !matches!(s, Span::Text(..)))
+                                .collect();
                             self.image_rows(&images, x, width, center);
                         }
                     } else {
@@ -765,7 +767,13 @@ impl Layout<'_> {
         for item in &items {
             match item {
                 Item::Text(spans, w) => {
-                    self.text(spans, ix, self.y + row_h - style.line_height, w + 1.0, style);
+                    self.text(
+                        spans,
+                        ix,
+                        self.y + row_h - style.line_height,
+                        w + 1.0,
+                        style,
+                    );
                     ix += w + gap;
                 }
                 Item::Image(img) => {
@@ -1051,7 +1059,11 @@ fn split_lines(spans: &[Span]) -> Vec<Vec<Span>> {
                         lines.push(Vec::new());
                     }
                     let line = lines.last_mut().expect("never empty");
-                    let piece = if line.is_empty() { piece.trim_start() } else { piece };
+                    let piece = if line.is_empty() {
+                        piece.trim_start()
+                    } else {
+                        piece
+                    };
                     if !piece.is_empty() {
                         line.push(Span::Text(piece.to_string(), *style));
                     }
@@ -1165,7 +1177,10 @@ mod tests {
     #[test]
     fn images_after_a_line_break_are_drawn_as_images() {
         let text = "**Languages**<br>\n<img src=\"a.svg\" alt=\"A, B\">\n";
-        let doc = lay(text, HashMap::from([("a.svg".to_string(), ImageSize::Ready(100, 20))]));
+        let doc = lay(
+            text,
+            HashMap::from([("a.svg".to_string(), ImageSize::Ready(100, 20))]),
+        );
         assert_eq!(doc.images.len(), 1);
         assert!(doc.images[0].y > 0.0, "the image goes below the title");
     }

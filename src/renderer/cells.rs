@@ -165,7 +165,10 @@ impl RowBuilder {
                     .saturating_sub(1);
                 let gcol = self.seg_map[i].1;
                 let fg = ctx.hl.colors(cells[gcol as usize].hl).fg;
-                let c = self.seg_text[g.byte as usize..].chars().next().unwrap_or(' ');
+                let c = self.seg_text[g.byte as usize..]
+                    .chars()
+                    .next()
+                    .unwrap_or(' ');
                 if let Some(ag) = atlas.get_drawn(c, &m, ctx.queue)? {
                     out.fg.push(Instance {
                         pos: [gcol as f32 * m.width + ag.left as f32, 0.0],
