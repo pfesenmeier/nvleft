@@ -19,7 +19,9 @@ pub enum GridChange {
         rows: i64,
         animate: bool,
     },
-    Reset { grid: GridId },
+    Reset {
+        grid: GridId,
+    },
     Typed {
         row_id: u64,
         start: usize,
@@ -71,7 +73,9 @@ impl EditorState {
     // Modes that take text, where an input method should compose.
     pub fn takes_text(&self) -> bool {
         let m = self.mode_name.as_str();
-        m.starts_with("insert") || m.starts_with("replace") || m == "terminal"
+        m.starts_with("insert")
+            || m.starts_with("replace")
+            || m == "terminal"
             || matches!(m, "cmdline_normal" | "cmdline_insert" | "cmdline_replace")
     }
 }
@@ -258,7 +262,10 @@ impl EditorState {
                     flushed = true;
                     self.detect_edits();
                 }
-                RedrawEvent::Restart(_) | RedrawEvent::Connect(_) | RedrawEvent::Bell | RedrawEvent::Unhandled(_) => {}
+                RedrawEvent::Restart(_)
+                | RedrawEvent::Connect(_)
+                | RedrawEvent::Bell
+                | RedrawEvent::Unhandled(_) => {}
             }
         }
         if viewport_scrolled {

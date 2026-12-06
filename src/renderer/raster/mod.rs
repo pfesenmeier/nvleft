@@ -142,10 +142,9 @@ impl Rasterizer {
             match dw.rasterize(&fonts.system, key, self.subpixel) {
                 Ok(Some(glyph)) => return glyph,
                 Ok(None) => {}
-                Err(err) => log::debug!(
-                    "DirectWrite: glyph {} not rasterized: {err}",
-                    key.glyph_id
-                ),
+                Err(err) => {
+                    log::debug!("DirectWrite: glyph {} not rasterized: {err}", key.glyph_id)
+                }
             }
         }
         #[cfg(target_os = "macos")]

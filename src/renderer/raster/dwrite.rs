@@ -71,7 +71,10 @@ impl DWrite {
                 let face = self
                     .load_face(system, key.font_id, simulations)
                     .unwrap_or_else(|err| {
-                        log::warn!("DirectWrite: font {:?} cannot be loaded: {err}", key.font_id);
+                        log::warn!(
+                            "DirectWrite: font {:?} cannot be loaded: {err}",
+                            key.font_id
+                        );
                         None
                     });
                 self.faces

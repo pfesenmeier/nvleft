@@ -322,7 +322,13 @@ impl Preview {
         }
     }
 
-    pub fn laid(&mut self, generation: u64, doc: Arc<Document>, max_width: u32, scale: f32) -> bool {
+    pub fn laid(
+        &mut self,
+        generation: u64,
+        doc: Arc<Document>,
+        max_width: u32,
+        scale: f32,
+    ) -> bool {
         if generation != self.generation {
             return false;
         }
@@ -517,11 +523,8 @@ fn read_source(source: &ImageSource) -> Result<Vec<u8>, String> {
             std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
         }
         ImageSource::Web(url) => {
-            let mut cmd = std::process::Command::new(if cfg!(windows) {
-                "curl.exe"
-            } else {
-                "curl"
-            });
+            let mut cmd =
+                std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
             cmd.args(["-sSfL", "--max-time", "20", "--max-filesize"])
                 .arg(MAX_DOWNLOAD.to_string())
                 .arg("--")
@@ -794,11 +797,9 @@ mod tests {
 
     #[test]
     fn resolves_image_paths() {
-        let r = |md: &str, url: &str, distro: &str| {
-            match resolve_image(md, url, distro)? {
-                ImageSource::File(p) => Some(p.to_string_lossy().into_owned()),
-                ImageSource::Web(u) => Some(u),
-            }
+        let r = |md: &str, url: &str, distro: &str| match resolve_image(md, url, distro)? {
+            ImageSource::File(p) => Some(p.to_string_lossy().into_owned()),
+            ImageSource::Web(u) => Some(u),
         };
         let wsl = |linux: &str| {
             if cfg!(windows) {
@@ -826,7 +827,13 @@ mod tests {
         assert_eq!(r("/home/j/a.md", "ftp://x.org/a.png", "cachyos"), None);
         assert_eq!(
             r("/home/j/a.md", "pic.png", ""),
-            Some("/home/j/pic.png".into())
+            // No distro: a native path, joined with the platform's separator.
+            Some(
+                std::path::Path::new("/home/j")
+                    .join("pic.png")
+                    .to_string_lossy()
+                    .into_owned()
+            )
         );
     }
 
@@ -848,7 +855,10 @@ mod tests {
 
     #[test]
     fn link_targets() {
-        assert_eq!(link_target("#My%20Title"), LinkTarget::Anchor("My Title".into()));
+        assert_eq!(
+            link_target("#My%20Title"),
+            LinkTarget::Anchor("My Title".into())
+        );
         assert_eq!(
             link_target("https://x.org/a?b#c"),
             LinkTarget::Web("https://x.org/a?b#c".into())

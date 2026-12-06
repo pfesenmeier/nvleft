@@ -6,7 +6,13 @@ pub fn path(id: u64) -> PathBuf {
     std::env::temp_dir().join(format!("re_snap_{}_{id}.png", std::process::id()))
 }
 
-pub fn save(path: &std::path::Path, bgra: &[u8], width: u32, height: u32, stride: u32) -> Result<()> {
+pub fn save(
+    path: &std::path::Path,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<()> {
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     for row in bgra.chunks(stride as usize).take(height as usize) {
         for px in row[..(width * 4) as usize].as_chunks::<4>().0 {
@@ -36,12 +42,18 @@ impl Recorder {
             }
         });
         log::info!("recording frames to {}", dir.display());
-        Some(Self { start: std::time::Instant::now(), tx, dir })
+        Some(Self {
+            start: std::time::Instant::now(),
+            tx,
+            dir,
+        })
     }
 
     pub fn push(&self, bgra: Vec<u8>, w: u32, h: u32, stride: u32) {
         let ms = self.start.elapsed().as_millis();
-        let _ = self.tx.send((self.dir.join(format!("{ms:07}.png")), bgra, w, h, stride));
+        let _ = self
+            .tx
+            .send((self.dir.join(format!("{ms:07}.png")), bgra, w, h, stride));
     }
 }
 

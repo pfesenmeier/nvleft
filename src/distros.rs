@@ -6,7 +6,11 @@ use crate::nvim::{Extension, NvimEvent};
 pub const EXTENSION: Extension = Extension {
     name: ":NvrightNew",
     lua: LUA,
-    args: || vec![Value::Array(installed().into_iter().map(Value::from).collect())],
+    args: || {
+        vec![Value::Array(
+            installed().into_iter().map(Value::from).collect(),
+        )]
+    },
     notifications: &["nvright_spawn"],
     decode: |_, args| {
         let distro = args.first().and_then(Value::as_str).unwrap_or_default();
@@ -74,8 +78,8 @@ pub fn spawn(distro: &str) {
 #[cfg(windows)]
 fn registry() -> Vec<String> {
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
-        RegGetValueW, RegOpenKeyExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+        RegOpenKeyExW,
     };
     use windows::core::{PCWSTR, PWSTR, w};
     let mut out = Vec::new();
@@ -95,8 +99,17 @@ fn registry() -> Vec<String> {
         for i in 0.. {
             let mut sub = [0u16; 128];
             let mut len = sub.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(sub.as_mut_ptr())), &mut len, None, None, None, None)
-                .is_err()
+            if RegEnumKeyExW(
+                key,
+                i,
+                Some(PWSTR(sub.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
             {
                 break;
             }

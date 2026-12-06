@@ -38,7 +38,11 @@ pub fn read() -> Option<Clip> {
         log::warn!("clipboard unavailable: held by another program");
         return None;
     }
-    let clip = unsafe { read_text().map(Clip::Text).or_else(|| read_image().map(Clip::Image)) };
+    let clip = unsafe {
+        read_text()
+            .map(Clip::Text)
+            .or_else(|| read_image().map(Clip::Image))
+    };
     let _ = unsafe { CloseClipboard() };
     clip
 }
@@ -142,14 +146,24 @@ pub fn read() -> Option<Clip> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
-    let u32_at = |i: usize| dib.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let u16_at = |i: usize| dib.get(i..i + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |i: usize| {
+        dib.get(i..i + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u16_at = |i: usize| {
+        dib.get(i..i + 2)
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+    };
     let (Some(header), Some(bits), Some(compression), Some(colors)) =
         (u32_at(0), u16_at(14), u32_at(16), u32_at(32))
     else {
         return Err("DIB too short".into());
     };
-    let masks = if compression == 3 && header == 40 { 12 } else { 0 };
+    let masks = if compression == 3 && header == 40 {
+        12
+    } else {
+        0
+    };
     let palette = match (bits, colors) {
         (b, 0) if b <= 8 => 4 << b,
         (_, n) => n * 4,

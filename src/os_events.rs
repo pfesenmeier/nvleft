@@ -80,16 +80,14 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         let hex = |b: u8| (b as char).to_digit(16);
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                    (Some(h), Some(l)) => {
-                        out.push((h * 16 + l) as u8);
-                        i += 3;
-                        continue;
-                    }
-                    _ => out.push(b'%'),
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
                 }
-            }
+                _ => out.push(b'%'),
+            },
             b => out.push(b),
         }
         i += 1;
@@ -111,11 +109,23 @@ mod tests {
 
     #[test]
     fn file_urls() {
-        assert_eq!(parse_url("file:///Users/me/a%20b.txt"), req("/Users/me/a b.txt", None, None));
-        assert_eq!(parse_url("file://localhost/tmp/x"), req("/tmp/x", None, None));
-        assert_eq!(parse_url("file:///Users/me/dev/"), req("/Users/me/dev", None, None));
+        assert_eq!(
+            parse_url("file:///Users/me/a%20b.txt"),
+            req("/Users/me/a b.txt", None, None)
+        );
+        assert_eq!(
+            parse_url("file://localhost/tmp/x"),
+            req("/tmp/x", None, None)
+        );
+        assert_eq!(
+            parse_url("file:///Users/me/dev/"),
+            req("/Users/me/dev", None, None)
+        );
         assert_eq!(parse_url("file:///"), req("/", None, None));
-        assert_eq!(parse_url("file:///caf%C3%A9.md"), req("/café.md", None, None));
+        assert_eq!(
+            parse_url("file:///caf%C3%A9.md"),
+            req("/café.md", None, None)
+        );
         assert_eq!(parse_url("https://example.com"), None);
     }
 
@@ -130,8 +140,14 @@ mod tests {
             parse_url("nvright://open?url=file%3A%2F%2F%2Ftmp%2Fa%2520b.rs&line=5"),
             req("/tmp/a b.rs", Some(5), None)
         );
-        assert_eq!(parse_url("nvright://open/?url=/tmp/a.rs"), req("/tmp/a.rs", None, None));
-        assert_eq!(parse_url("nvright://open?url=file:///x&line=0"), req("/x", None, None));
+        assert_eq!(
+            parse_url("nvright://open/?url=/tmp/a.rs"),
+            req("/tmp/a.rs", None, None)
+        );
+        assert_eq!(
+            parse_url("nvright://open?url=file:///x&line=0"),
+            req("/x", None, None)
+        );
         assert_eq!(parse_url("nvright://open?line=3"), None);
         assert_eq!(parse_url("nvright://open?url=https://evil.example/x"), None);
         assert_eq!(parse_url("nvright://run?url=file:///x"), None);

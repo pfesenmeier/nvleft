@@ -5,9 +5,9 @@ use cosmic_text::CacheKey;
 use super::boxdraw;
 use std::sync::{Arc, Weak};
 
-use crate::images::Fitted;
 use super::font::{CellMetrics, Fonts};
 use super::raster::{Coverage, RasterGlyph, Rasterizer};
+use crate::images::Fitted;
 
 const SIZE: u32 = 2048;
 const PADDING: u32 = 1;

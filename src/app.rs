@@ -13,17 +13,17 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use cosmic_text::FontSystem;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::clipboard::Clip;
 use crate::config::Config;
 use crate::editor::{EditorState, MAIN_GRID};
+use crate::images::{FitKey, Fitted, ImageStore};
 use crate::input::{self, Mods};
 use crate::latency::Latency;
 use crate::links::Link;
-use crate::nvim::{NvimCommand, NvimEvent};
 use crate::nvim::redraw::RedrawEvent;
+use crate::nvim::{NvimCommand, NvimEvent};
 use crate::pointer::{self, Intent, Pointer};
 use crate::preview::layout::Params;
-use crate::clipboard::Clip;
-use crate::images::{FitKey, Fitted, ImageStore};
 use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
@@ -300,16 +300,12 @@ impl App {
         if !(presented && sized && settled) && waited < MAX_HIDDEN {
             return;
         }
-        if !self.config.hidden
-            && !(self.cloaked && crate::window_state::set_cloaked(window, false))
+        if !self.config.hidden && !(self.cloaked && crate::window_state::set_cloaked(window, false))
         {
             window.set_visible(true);
         }
         if presented && sized && settled {
-            log::info!(
-                "window shown after {waited:?} (cloaked: {})",
-                self.cloaked
-            );
+            log::info!("window shown after {waited:?} (cloaked: {})", self.cloaked);
         } else {
             log::warn!(
                 "window shown after {waited:?} without a final frame \
@@ -509,19 +505,15 @@ impl App {
                 Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
                 None => renderer.text_size_px(),
             },
-            family: self
-                .config
-                .preview_font
-                .clone()
-                .or_else(|| {
-                    if cfg!(windows) {
-                        Some("Segoe UI".to_string())
-                    } else if cfg!(target_os = "macos") {
-                        Some("Helvetica Neue".to_string())
-                    } else {
-                        None
-                    }
-                }),
+            family: self.config.preview_font.clone().or_else(|| {
+                if cfg!(windows) {
+                    Some("Segoe UI".to_string())
+                } else if cfg!(target_os = "macos") {
+                    Some("Helvetica Neue".to_string())
+                } else {
+                    None
+                }
+            }),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
             theme: self.preview.theme(defaults.fg, defaults.bg),
@@ -597,11 +589,13 @@ impl App {
             NvimEvent::Recent(event) if !self.config.hidden => {
                 #[cfg(target_os = "macos")]
                 {
-                    let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
-                        &event;
+                    let (crate::jumplist::RecentEvent::File(e)
+                    | crate::jumplist::RecentEvent::Dir(e)) = &event;
                     crate::macos::note_recent(&e.path);
                 }
-                let recent = self.recent.get_or_insert_with(crate::jumplist::Recent::load);
+                let recent = self
+                    .recent
+                    .get_or_insert_with(crate::jumplist::Recent::load);
                 if recent.add(event) {
                     recent.save();
                     let proxy = self.jump_proxy.clone();
@@ -853,7 +847,10 @@ impl App {
     fn open_path(&mut self, path: &std::path::Path, split: bool) {
         let dir = path.is_dir();
         let path = crate::nvim::launch::nvim_path(&self.config.nvim, &path.to_string_lossy());
-        self.send(NvimCommand::Lua(DROP.into(), vec![path.into(), dir.into(), split.into()]));
+        self.send(NvimCommand::Lua(
+            DROP.into(),
+            vec![path.into(), dir.into(), split.into()],
+        ));
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
@@ -990,11 +987,7 @@ impl App {
         self.refresh_preview();
         if let Some(window) = &self.window {
             if let Some(title) = self.state.title.take() {
-                window.set_title(if title.is_empty() {
-                    "nvright"
-                } else {
-                    &title
-                });
+                window.set_title(if title.is_empty() { "nvright" } else { &title });
             }
             window.request_redraw();
         }
@@ -1453,7 +1446,6 @@ fn ctrl_down(_tracked: bool) -> bool {
 fn ctrl_down(tracked: bool) -> bool {
     tracked
 }
-
 
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 

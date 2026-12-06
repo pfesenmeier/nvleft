@@ -53,7 +53,11 @@ fn windows() -> Option<Theme> {
     }
     .ok()
     .ok()?;
-    Some(if light == 0 { Theme::Dark } else { Theme::Light })
+    Some(if light == 0 {
+        Theme::Dark
+    } else {
+        Theme::Light
+    })
 }
 
 // Vim script for --cmd, before the user's config, so a colorscheme chosen
@@ -87,7 +91,10 @@ mod tests {
 
     #[test]
     fn startup_cmd_sets_background_when_asked() {
-        assert_eq!(startup_cmd(Theme::Dark, false), "let g:nvright_appearance = 'dark'");
+        assert_eq!(
+            startup_cmd(Theme::Dark, false),
+            "let g:nvright_appearance = 'dark'"
+        );
         assert_eq!(
             startup_cmd(Theme::Light, true),
             "let g:nvright_appearance = 'light' | set background=light"

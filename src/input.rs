@@ -73,12 +73,22 @@ impl Mods {
 
     // The modifier of GUI shortcuts (zoom, paste, preview, links): Cmd on macOS, Ctrl elsewhere.
     pub fn primary(self) -> bool {
-        if cfg!(target_os = "macos") { self.logo } else { self.ctrl }
+        if cfg!(target_os = "macos") {
+            self.logo
+        } else {
+            self.ctrl
+        }
     }
 
     // Only the primary modifier, possibly with Shift.
     pub fn primary_only(self) -> bool {
-        self.primary() && !self.alt && if cfg!(target_os = "macos") { !self.ctrl } else { !self.logo }
+        self.primary()
+            && !self.alt
+            && if cfg!(target_os = "macos") {
+                !self.ctrl
+            } else {
+                !self.logo
+            }
     }
 
     // Typed text that goes to Neovim as is, despite the modifiers held.

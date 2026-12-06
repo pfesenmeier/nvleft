@@ -31,8 +31,8 @@ use font::{FontRequest, Fonts};
 use gpu::{Frame, Gpu};
 use image_pipeline::{ImagePipeline, ImageQuad, ImageTexture};
 use pipeline::{
-    CellPipeline, CursorPipeline, Instance, KIND_ROUNDED, KIND_SHADOW, KIND_SOLID, Segment, pack_rgb,
-    pack_rgba,
+    CellPipeline, CursorPipeline, Instance, KIND_ROUNDED, KIND_SHADOW, KIND_SOLID, Segment,
+    pack_rgb, pack_rgba,
 };
 
 type Placed = (GridId, i64, i64);
@@ -547,7 +547,11 @@ impl Renderer {
                 self.gpu.surface_config.width,
                 self.gpu.surface_config.height,
             ];
-            match self.wallpaper.as_ref().and_then(|w| Some((&w.texture, w.quad?))) {
+            match self
+                .wallpaper
+                .as_ref()
+                .and_then(|w| Some((&w.texture, w.quad?)))
+            {
                 Some((texture, quad)) => {
                     self.images
                         .draw_one(&mut pass, texture, quad, [0, 0, size[0], size[1]], size);
@@ -556,7 +560,8 @@ impl Renderer {
                         if let Some(base) = run.last().filter(|s| s.replace)
                             && let Some(scissor) = base.scissor
                         {
-                            self.images.draw_one(&mut pass, texture, quad, scissor, size);
+                            self.images
+                                .draw_one(&mut pass, texture, quad, scissor, size);
                         }
                     }
                 }
@@ -675,7 +680,14 @@ impl Renderer {
         let mut out = RowInstances::default();
         if self
             .builder
-            .build(&row, &ctx, &mut self.fonts, &mut self.raster, &mut self.atlas, &mut out)
+            .build(
+                &row,
+                &ctx,
+                &mut self.fonts,
+                &mut self.raster,
+                &mut self.atlas,
+                &mut out,
+            )
             .is_err()
         {
             log::warn!("atlas full, input method text not drawn");
@@ -695,8 +707,13 @@ impl Renderer {
         ));
         if let Some(col) = caret_col {
             let bar = (self.scale as f32).round().max(1.0);
-            self.instances
-                .push(Instance::solid(x + col as f32 * m.width, y, bar, m.height, fg));
+            self.instances.push(Instance::solid(
+                x + col as f32 * m.width,
+                y,
+                bar,
+                m.height,
+                fg,
+            ));
         }
         self.preedit_range = start..self.instances.len() as u32;
         true
@@ -768,17 +785,27 @@ impl Renderer {
         let eligible: Vec<(GridId, CellRect)> = order
             .iter()
             .filter(|(id, _, _)| {
-                state.placements.get(id).is_some_and(|p| {
-                    p.shadow && p.mouse && matches!(p.layer, Layer::Float { .. })
-                })
+                state
+                    .placements
+                    .get(id)
+                    .is_some_and(|p| p.shadow && p.mouse && matches!(p.layer, Layer::Float { .. }))
             })
             .filter_map(|&(id, row, col)| {
                 let g = state.grids.get(&id)?;
                 let (width, height) = (g.width() as i64, g.height() as i64);
-                Some((id, CellRect { row, col, width, height }))
+                Some((
+                    id,
+                    CellRect {
+                        row,
+                        col,
+                        width,
+                        height,
+                    },
+                ))
             })
             .collect();
-        self.float_since.retain(|id, _| eligible.iter().any(|(e, _)| e == id));
+        self.float_since
+            .retain(|id, _| eligible.iter().any(|(e, _)| e == id));
         if eligible.is_empty() || self.float_animation.is_zero() {
             self.float_group = None;
             return;
@@ -857,7 +884,10 @@ impl Renderer {
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        let (w, h) = (self.gpu.surface_config.width, self.gpu.surface_config.height);
+        let (w, h) = (
+            self.gpu.surface_config.width,
+            self.gpu.surface_config.height,
+        );
         let data = match slice.get_mapped_range() {
             Ok(data) => data,
             Err(err) => return log::warn!("mapping the frame: {err:?}"),
@@ -1266,7 +1296,8 @@ impl Renderer {
                 }
                 CursorShape::Horizontal => {
                     let ch = (m.height * fraction).round().max(1.0);
-                    self.mcursors.push(Instance::solid(x, y + m.height - ch, m.width, ch, bg));
+                    self.mcursors
+                        .push(Instance::solid(x, y + m.height - ch, m.width, ch, bg));
                 }
                 CursorShape::Block => {
                     let t = (m.width / 9.0).round().max(1.0);
@@ -1562,7 +1593,13 @@ fn push_scrollbar(
     }
     if scrollable(&view) {
         let (ty, th) = thumb(&view, h - 4.0, ctx.min);
-        let level = if dragging { 0.5 } else if hover { 0.4 } else { 0.28 };
+        let level = if dragging {
+            0.5
+        } else if hover {
+            0.4
+        } else {
+            0.28
+        };
         instances.push(Instance {
             color: pack_rgba(fg, a(level)),
             kind: KIND_ROUNDED,
