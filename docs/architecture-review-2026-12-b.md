@@ -8,7 +8,7 @@ Numbering continues from the first review, so "candidate 5" still means the fram
 
 | # | Candidate | Strength | Status |
 |---|---|---|---|
-| 8 | Bug: a full atlas crashes the renderer | — | not started |
+| 8 | Bug: a full atlas crashes the renderer | — | done |
 | 9 | One preview pane module | Strong (top pick) | done |
 | 10 | Window geometry as a value | Worth exploring (do with 9) | done |
 | 5 | Frame plan separate from GPU submission (from the first review) | Strong (was: worth exploring) | not started |
@@ -49,6 +49,8 @@ Quick fix, both parts:
 
 - On a failed second try, draw what is there: skip rows that are not in the cache instead of indexing (or present the previous frame), so a full atlas never panics.
 - Don't put pictures larger than the atlas in it: clamp the fit to the atlas size in `images::fit`, or draw large kitty pictures through `ImagePipeline` like preview pictures.
+
+**Fixed:** on a failed second try, the three steps each run (no `||`), and `cover_missing_rows` gives every row left out of the cache an empty entry that the next frame builds again, so the frame draws what fit and nothing panics. The second part was already in place: `images::MAX_FIT` (2,000 px) keeps fits smaller than the atlas.
 
 A test that would have caught it needs candidate 5: with the frame plan apart from the GPU, "a picture larger than the atlas is not drawn and nothing panics" is a plain unit test.
 

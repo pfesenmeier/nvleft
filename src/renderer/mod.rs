@@ -50,6 +50,15 @@ pub struct Scene<'a> {
     pub bar_highlight: Option<(GridId, bool)>,
 }
 
+// Gives every row that has no cache entry an empty one, so a frame whose
+// glyphs did not all fit in the atlas draws what it has instead of panicking.
+// The entry is never marked as built, so the next frame builds it again.
+fn cover_missing_rows(rows: &mut HashMap<u64, CachedRow>, ids: impl Iterator<Item = u64>) {
+    for id in ids {
+        rows.entry(id).or_default();
+    }
+}
+
 #[derive(Default)]
 struct CachedRow {
     // The frame that last drew the row.
@@ -502,11 +511,19 @@ impl Renderer {
         {
             log::info!("atlas full, rebuilding");
             self.clear_atlas();
-            if self.prepare_preview(pane.as_ref()).is_err()
-                || self.update_rows(&order, state, images).is_err()
-                || self.prepare_ui_images(images).is_err()
-            {
+            // Each step runs even if one before it failed, so as much as fits
+            // is drawn.
+            let preview = self.prepare_preview(pane.as_ref());
+            let rows = self.update_rows(&order, state, images);
+            let ui = self.prepare_ui_images(images);
+            if preview.is_err() || rows.is_err() || ui.is_err() {
                 log::error!("the visible glyphs do not fit in the atlas");
+                cover_missing_rows(
+                    &mut self.rows,
+                    order
+                        .iter()
+                        .flat_map(|(id, _, _)| state.grids[id].rows.iter().map(|row| row.id)),
+                );
             }
         }
         self.motion
@@ -1809,6 +1826,27 @@ fn to_wgpu_color(rgb: u32, alpha: f32) -> wgpu::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_that_did_not_fit_are_drawn_empty_and_built_again() {
+        let mut rows = HashMap::new();
+        rows.insert(
+            1,
+            CachedRow {
+                used: 5,
+                rev: 3,
+                instances: Arc::new(RowInstances {
+                    bg: vec![Instance::solid(0.0, 0.0, 1.0, 1.0, 0)],
+                    ..RowInstances::default()
+                }),
+            },
+        );
+        cover_missing_rows(&mut rows, [1, 2].into_iter());
+        assert_eq!(rows[&1].instances.bg.len(), 1);
+        assert!(rows[&2].instances.bg.is_empty() && rows[&2].instances.fg.is_empty());
+        // Never marked as built, so the next frame builds it.
+        assert_eq!((rows[&2].used, rows[&2].rev), (0, 0));
+    }
 
     fn rect(row: i64, col: i64, width: i64, height: i64) -> CellRect {
         CellRect {
