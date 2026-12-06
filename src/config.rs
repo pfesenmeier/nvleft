@@ -54,7 +54,7 @@ pub enum Ime {
 impl Ime {
     pub const NAMES: &[&str] = &["insert", "always", "never"];
 
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "insert" => Self::Insert,
             "always" => Self::Always,
@@ -63,7 +63,7 @@ impl Ime {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Insert => "insert",
             Self::Always => "always",
@@ -251,7 +251,7 @@ impl Config {
         Ok(config)
     }
 
-    fn apply_file(&mut self, text: &str) -> Result<()> {
+    pub(crate) fn apply_file(&mut self, text: &str) -> Result<()> {
         let table: toml::Table = text.parse()?;
         for (key, value) in table {
             match (key.as_str(), value) {
@@ -288,21 +288,18 @@ impl Config {
                 "--config" => {
                     args.next();
                 }
-                "--latency" | "--no-wsl" | "--blur" | "--hidden" | "--system-background"
-                | "--wait" => self.set_flag(&arg[2..], true)?,
+                "--latency" | "--no-wsl" | "--hidden" | "--wait" => self.set_flag(&arg[2..], true)?,
                 "-f" => self.wait = true,
-                "--no-titlebar-colors" => self.titlebar = false,
-                "--no-font-smoothing" => self.font_smoothing = false,
-                "--no-multigrid" => self.multigrid = false,
-                "--no-floating-shadow" => self.floating_shadow = false,
-                "--no-ui-img" => self.ui_img = false,
-                "--no-multicursor" => self.multicursor = false,
+                flag if flag.starts_with("--") && is_bool_option(&flag[2..]) => self.set_flag(&flag[2..], true)?,
+                flag if flag.starts_with("--no-") && is_bool_option(&flag[5..]) => {
+                    self.set_flag(&flag[5..], false)?
+                }
                 flag if flag.starts_with("--") => {
                     let value = args
                         .next()
                         .with_context(|| format!("{flag} requires a value"))?;
                     self.set(&flag[2..], &value)
-                        .map_err(|e| anyhow::anyhow!("{e}\n\n{USAGE}"))?;
+                        .map_err(|e| anyhow::anyhow!("{e:#}\n\n{USAGE}"))?;
                 }
                 other if other.starts_with('-') => {
                     bail!("unknown argument: {other}\n\n{USAGE}")
@@ -313,227 +310,42 @@ impl Config {
         Ok(())
     }
 
+    // A command-line flag or a boolean in config.toml.
     fn set_flag(&mut self, key: &str, on: bool) -> Result<()> {
         match key {
             "latency" => self.latency = on,
             "no-wsl" => self.nvim.no_wsl = on,
-            "multigrid" => self.multigrid = on,
-            "floating-shadow" => self.floating_shadow = on,
-            "ui-img" => self.ui_img = on,
-            "multicursor" => self.multicursor = on,
-            "blur" => self.blur = on,
             "hidden" => self.hidden = on,
-            "system-background" => self.system_background = on,
             "wait" => self.wait = on,
-            "titlebar-colors" => self.titlebar = on,
-            "font-smoothing" => self.font_smoothing = on,
-            _ => bail!("unknown or non-boolean option: {key}"),
+            _ => match crate::settings::find(key) {
+                Some(opt) if opt.kind == crate::settings::Kind::Bool => {
+                    opt.set(self, &on.to_string())?
+                }
+                _ => bail!("unknown or non-boolean option: {key}"),
+            },
         }
         Ok(())
     }
 
-    pub fn set_value(&mut self, key: &str, value: &str) -> Result<()> {
-        match key {
-            "floating-shadow" | "multigrid" | "blur" | "system-background" | "titlebar-colors" | "font-smoothing" => {
-                let on = match value {
-                    "true" | "on" | "yes" | "1" => true,
-                    "false" | "off" | "no" | "0" => false,
-                    _ => bail!("{key}: expected true or false, not {value}"),
-                };
-                self.set_flag(key, on)
-            }
-            _ => self.set(key, value),
+    // A value on the command line, in config.toml or from `:Nvright`.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        if let Some(opt) = crate::settings::find(key) {
+            return opt.set(self, value);
         }
-    }
-
-    pub fn get(&self, key: &str) -> Option<String> {
-        let opt = |v: &Option<String>| v.clone().unwrap_or_default();
-        let num = |v: Option<f32>| v.map(|n| n.to_string()).unwrap_or_default();
-        Some(match key {
-            "font" => opt(&self.font),
-            "font-size" => num(self.font_size),
-            "font-weight" => self.font_weight.map(|w| w.to_string()).unwrap_or_default(),
-            "hinting" => if self.hinting { "full" } else { "none" }.into(),
-            "antialias" => match self.antialias {
-                Antialias::Subpixel => "subpixel".into(),
-                Antialias::Grayscale => "grayscale".into(),
-            },
-            "present-mode" => match self.present_mode {
-                None => String::new(),
-                Some(wgpu::PresentMode::Fifo) => "fifo".into(),
-                Some(wgpu::PresentMode::FifoRelaxed) => "fifo-relaxed".into(),
-                Some(wgpu::PresentMode::Mailbox) => "mailbox".into(),
-                Some(wgpu::PresentMode::Immediate) => "immediate".into(),
-                Some(other) => format!("{other:?}"),
-            },
-            "cursor-animation" => self.cursor_animation_ms.to_string(),
-            "cursor-trail" => self.cursor_trail.to_string(),
-            "scroll-animation" => self.scroll_animation_ms.to_string(),
-            "text-fade" => self.text_fade_ms.to_string(),
-            "text-slide" => self.text_slide_ms.to_string(),
-            "float-animation" => self.float_animation_ms.to_string(),
-            "floating-shadow" => self.floating_shadow.to_string(),
-            "backdrop" => self.backdrop.to_string(),
-            "opacity" => self.opacity.to_string(),
-            "blur" => self.blur.to_string(),
-            "background-image" => opt(&self.background_image),
-            "background-image-opacity" => self.background_image_opacity.to_string(),
-            "multigrid" => self.multigrid.to_string(),
-            "ui-img" => self.ui_img.to_string(),
-            "multicursor" => self.multicursor.to_string(),
-            "preview-width" => self.preview_width.to_string(),
-            "preview-font" => opt(&self.preview_font),
-            "preview-font-size" => num(self.preview_font_size),
-            "option-as-alt" => self.option_as_alt.name().into(),
-            "ime" => self.ime.name().into(),
-            "system-background" => self.system_background.to_string(),
-            "titlebar-colors" => self.titlebar.to_string(),
-            "font-smoothing" => self.font_smoothing.to_string(),
-            "shell" => opt(&self.nvim.shell),
-            "nvim" => self.nvim.nvim.clone(),
-            _ => return None,
-        })
-    }
-
-    pub fn reset(&mut self, key: &str) {
-        let d = Self::default();
-        match key {
-            "font" => self.font = d.font,
-            "font-size" => self.font_size = d.font_size,
-            "font-weight" => self.font_weight = d.font_weight,
-            "hinting" => self.hinting = d.hinting,
-            "antialias" => self.antialias = d.antialias,
-            "present-mode" => self.present_mode = d.present_mode,
-            "cursor-animation" => self.cursor_animation_ms = d.cursor_animation_ms,
-            "cursor-trail" => self.cursor_trail = d.cursor_trail,
-            "scroll-animation" => self.scroll_animation_ms = d.scroll_animation_ms,
-            "text-fade" => self.text_fade_ms = d.text_fade_ms,
-            "text-slide" => self.text_slide_ms = d.text_slide_ms,
-            "float-animation" => self.float_animation_ms = d.float_animation_ms,
-            "floating-shadow" => self.floating_shadow = d.floating_shadow,
-            "backdrop" => self.backdrop = d.backdrop,
-            "opacity" => self.opacity = d.opacity,
-            "blur" => self.blur = d.blur,
-            "background-image" => self.background_image = d.background_image,
-            "background-image-opacity" => {
-                self.background_image_opacity = d.background_image_opacity
-            }
-            "multigrid" => self.multigrid = d.multigrid,
-            "ui-img" => self.ui_img = d.ui_img,
-            "multicursor" => self.multicursor = d.multicursor,
-            "preview-width" => self.preview_width = d.preview_width,
-            "preview-font" => self.preview_font = d.preview_font,
-            "preview-font-size" => self.preview_font_size = d.preview_font_size,
-            "option-as-alt" => self.option_as_alt = d.option_as_alt,
-            "ime" => self.ime = d.ime,
-            "system-background" => self.system_background = d.system_background,
-            "titlebar-colors" => self.titlebar = d.titlebar,
-            "font-smoothing" => self.font_smoothing = d.font_smoothing,
-            "shell" => self.nvim.shell = d.nvim.shell,
-            "nvim" => self.nvim.nvim = d.nvim.nvim,
-            _ => {}
-        }
-    }
-
-    fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "log" => self.log_filter = value.to_string(),
-            "present-mode" => self.present_mode = Some(parse_present_mode(value)?),
             "bg" => self.background = parse_rgb(value)?,
-            "font" => self.font = Some(value.to_string()),
-            "font-size" => {
-                self.font_size = Some(
-                    value
-                        .parse()
-                        .ok()
-                        .filter(|s: &f32| *s > 0.0)
-                        .with_context(|| format!("invalid size: {value}"))?,
-                )
-            }
-            "antialias" => {
-                self.antialias = match value {
-                    "subpixel" => Antialias::Subpixel,
-                    "grayscale" => Antialias::Grayscale,
-                    other => bail!("invalid antialias: {other}"),
-                }
-            }
-            "font-weight" => self.font_weight = Some(parse_weight(value)?),
-            "hinting" => {
-                self.hinting = match value {
-                    "full" => true,
-                    "none" => false,
-                    other => bail!("invalid hinting: {other}"),
-                }
-            }
-            "cursor-animation" => self.cursor_animation_ms = parse_ms(value)?,
-            "cursor-trail" => {
-                self.cursor_trail = value
-                    .parse()
-                    .ok()
-                    .filter(|t: &f32| (0.0..=1.0).contains(t))
-                    .with_context(|| format!("invalid trail: {value} (0-1)"))?;
-            }
-            "scroll-animation" => self.scroll_animation_ms = parse_ms(value)?,
-            "text-fade" => self.text_fade_ms = parse_ms(value)?,
-            "float-animation" => self.float_animation_ms = parse_ms(value)?,
-            "text-slide" => self.text_slide_ms = parse_ms(value)?,
-            "backdrop" => {
-                self.backdrop = value
-                    .parse()
-                    .ok()
-                    .filter(|b: &f32| (0.0..=1.0).contains(b))
-                    .with_context(|| format!("invalid backdrop: {value} (0-1)"))?;
-            }
-            "opacity" => {
-                self.opacity = value
-                    .parse()
-                    .ok()
-                    .filter(|o: &f32| (0.1..=1.0).contains(o))
-                    .with_context(|| format!("invalid opacity: {value} (0.1-1)"))?;
-            }
-            "background-image" => self.background_image = Some(value.to_string()),
-            "background-image-opacity" => {
-                self.background_image_opacity = value
-                    .parse()
-                    .ok()
-                    .filter(|o: &f32| (0.0..=1.0).contains(o))
-                    .with_context(|| format!("invalid opacity: {value} (0-1)"))?;
-            }
-            "preview-width" => {
-                self.preview_width = value
-                    .parse()
-                    .ok()
-                    .filter(|w: &f32| (0.2..=0.8).contains(w))
-                    .with_context(|| format!("invalid width: {value} (0.2-0.8)"))?;
-            }
-            "preview-font" => self.preview_font = Some(value.to_string()),
-            "preview-font-size" => {
-                self.preview_font_size = Some(
-                    value
-                        .parse()
-                        .ok()
-                        .filter(|s: &f32| *s > 0.0)
-                        .with_context(|| format!("invalid size: {value}"))?,
-                )
-            }
-            "ime" => {
-                self.ime = Ime::parse(value)
-                    .with_context(|| format!("invalid ime: {value} (insert, always, never)"))?
-            }
-            "option-as-alt" => {
-                self.option_as_alt = OptionAsAlt::parse(value).with_context(|| {
-                    format!("invalid option-as-alt: {value} (both, left, right, none)")
-                })?
-            }
-            "nvim" => self.nvim.nvim = value.to_string(),
             "wsl" => self.nvim.wsl = value.to_string(),
             "distro" => self.nvim.distro = Some(value.to_string()),
             "cwd" => self.nvim.cwd = Some(value.to_string()),
-            "shell" => self.nvim.shell = Some(value.to_string()),
             _ => bail!("unknown option: {key}"),
         }
         Ok(())
     }
+}
+
+fn is_bool_option(key: &str) -> bool {
+    crate::settings::find(key).is_some_and(|o| o.kind == crate::settings::Kind::Bool)
 }
 
 pub fn config_dir() -> Option<std::path::PathBuf> {
@@ -565,14 +377,6 @@ fn finder_cwd() -> Option<String> {
     std::env::var("HOME").ok()
 }
 
-pub fn parse_weight(value: &str) -> Result<u16> {
-    value
-        .parse()
-        .ok()
-        .filter(|w| (100..=900).contains(w))
-        .with_context(|| format!("invalid weight: {value} (100-900)"))
-}
-
 impl NvimLaunch {
     fn infer_wsl_location(&mut self) {
         let Ok(dir) = std::env::current_dir() else {
@@ -592,23 +396,6 @@ impl NvimLaunch {
         self.distro.get_or_insert(distro);
         self.cwd.get_or_insert(linux_dir);
     }
-}
-
-fn parse_ms(s: &str) -> Result<u64> {
-    s.parse()
-        .ok()
-        .filter(|ms| *ms <= 2000)
-        .with_context(|| format!("invalid duration: {s} (milliseconds, 0-2000)"))
-}
-
-fn parse_present_mode(s: &str) -> Result<wgpu::PresentMode> {
-    Ok(match s {
-        "fifo" => wgpu::PresentMode::Fifo,
-        "fifo-relaxed" => wgpu::PresentMode::FifoRelaxed,
-        "mailbox" => wgpu::PresentMode::Mailbox,
-        "immediate" => wgpu::PresentMode::Immediate,
-        _ => bail!("invalid present mode: {s}"),
-    })
 }
 
 fn parse_rgb(s: &str) -> Result<[u8; 3]> {
@@ -640,6 +427,10 @@ mod tests {
             .unwrap();
         assert_eq!(c.font_weight, Some(600));
         assert_eq!(c.nvim.args, ["-u", "x.lua", "file.rs"]);
+        c.apply_args(vec!["--no-ui-img".into(), "--blur".into(), "--no-wsl".into()])
+            .unwrap();
+        assert_eq!((c.ui_img, c.blur, c.nvim.no_wsl), (false, true, true));
+        assert!(c.apply_args(vec!["--no-font".into()]).is_err());
         assert!(c.apply_file("pippo = 1").is_err());
         assert!(c.apply_file("font-weight = 50").is_err());
     }

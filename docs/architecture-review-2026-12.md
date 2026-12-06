@@ -18,9 +18,9 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 
 | # | Candidate | Strength | Status |
 |---|---|---|---|
-| 0 | Bug: `:Nvright set ui-img` / `multicursor` | — | open |
+| 0 | Bug: `:Nvright set ui-img` / `multicursor` | — | fixed by 2 |
 | 1 | One module per nvim-side extension | Strong | not started |
-| 2 | One option registry | Strong (top pick) | not started |
+| 2 | One option registry | Strong (top pick) | done |
 | 3 | One image residency module | Strong | not started |
 | 4 | Pointer routing out of App | Strong | not started |
 | 5 | Frame plan separate from GPU submission | Worth exploring | not started |
@@ -80,6 +80,8 @@ Quick fix: add the two keys to the list. The fix that stops this class of bug is
 **Dependency category:** in-process.
 
 **Tests:** a table test over every entry in `OPTIONS`: parse a sample value, read it back with `get`, reset it, and check the TOML line. Bug 0 fails this test.
+
+**Outcome:** each `settings::Opt` now holds its parse, `get` and `reset` (through the `opt!` macro) and an `Effect`. `live` is derived from the effect (`Effect::Restart` means not live). `Config::set` and the boolean flags (`--x` / `--no-x`, TOML booleans) look options up in the registry, and only CLI-only keys (`log`, `bg`, `wsl`, `distro`, `cwd`, `latency`, `no-wsl`, `hidden`, `wait`) are matched by name. `App::apply_option` matches on `Effect`, not on names. The test is `settings::tests::every_option_round_trips`.
 
 ## 3. One image residency module (Strong)
 
