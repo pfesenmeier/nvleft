@@ -49,6 +49,7 @@ async fn session(
     // another one after :connect. It runs over our stdio, so it is kept
     // alive here: :connect back to it still works.
     let mut first_server: Option<KeptServer> = None;
+    let mut reattach = false;
     loop {
         log::info!("starting: {:?}", cmd.as_std());
         let handoff = Arc::new(Handoff::default());
@@ -65,9 +66,19 @@ async fn session(
         opts.set_rgb(true)
             .set_linegrid_external(true)
             .set_multigrid_external(multigrid);
-        nvim.ui_attach(size.0 as i64, size.1 as i64, &opts)
+        // Neovim only sends win_pos when a window moves. A server that already
+        // had a UI of this size (after :connect or :restart) sends none, so its
+        // window grids are never placed and show blank. Attaching one row short
+        // and then resizing makes every window move, which sends them.
+        let rows = if reattach { size.1.saturating_sub(1).max(1) } else { size.1 };
+        nvim.ui_attach(size.0 as i64, rows as i64, &opts)
             .await
             .context("nvim_ui_attach failed")?;
+        if rows != size.1
+            && let Err(err) = nvim.ui_try_resize(size.0 as i64, size.1 as i64).await
+        {
+            log::warn!("cannot resize after attaching: {err}");
+        }
         log::info!("ui_attach done after {:?}", started.elapsed());
         tokio::spawn(install_lua(nvim.clone(), lua));
         let ties = life.ties();
@@ -151,6 +162,7 @@ async fn session(
             Step::Attach { via, addr, .. } => {
                 cmd = launch::bridge_command(launch, &addr)
                     .with_context(|| format!("{via}: cannot write the bridge script"))?;
+                reattach = true;
                 let _ = proxy.send_event(UserEvent::NvimReattached);
             }
         }
