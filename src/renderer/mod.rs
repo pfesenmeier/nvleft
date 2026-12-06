@@ -22,7 +22,7 @@ use crate::editor::{Cell, CellText, EditorState, GridChange, Layer, MAIN_GRID, R
 use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
-use crate::nvim::redraw::GridId;
+use crate::nvim::redraw::{GridId, Mode};
 use crate::preview::pane::Paint;
 use animation::{CursorAnimation, Region, Scrolling};
 use atlas::{Atlas, AtlasFull};
@@ -1235,8 +1235,9 @@ impl Renderer {
                 [x, y + m.height - ch, w, ch]
             }
         };
-        let snap = state.terminal_mode || state.terminal_mode != self.cursor_in_terminal;
-        self.cursor_in_terminal = state.terminal_mode;
+        let in_terminal = state.mode == Mode::Terminal;
+        let snap = in_terminal || in_terminal != self.cursor_in_terminal;
+        self.cursor_in_terminal = in_terminal;
         self.cursor.retarget(
             rect,
             [m.width, m.height],

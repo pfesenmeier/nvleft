@@ -620,7 +620,7 @@ impl App {
         let wanted = match self.config.ime {
             crate::config::Ime::Always => true,
             crate::config::Ime::Never => false,
-            crate::config::Ime::Insert => self.state.takes_text(),
+            crate::config::Ime::Insert => self.state.mode.takes_text(),
         };
         if wanted == self.ime_allowed {
             return;

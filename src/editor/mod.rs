@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub use grid::{Cell, CellText, Grid, Row, TextInterner};
 pub use highlight::HlTable;
 
-use crate::nvim::redraw::{GridId, ModeInfo, RedrawEvent, Viewport};
+use crate::nvim::redraw::{GridId, Mode, ModeInfo, RedrawEvent, Viewport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridChange {
@@ -69,17 +69,6 @@ pub struct Preedit {
     pub caret: Option<usize>,
 }
 
-impl EditorState {
-    // Modes that take text, where an input method should compose.
-    pub fn takes_text(&self) -> bool {
-        let m = self.mode_name.as_str();
-        m.starts_with("insert")
-            || m.starts_with("replace")
-            || m == "terminal"
-            || matches!(m, "cmdline_normal" | "cmdline_insert" | "cmdline_replace")
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub grids: HashMap<GridId, Grid>,
@@ -89,9 +78,7 @@ pub struct EditorState {
     pub cursor: Cursor,
     pub modes: Vec<ModeInfo>,
     pub mode_idx: usize,
-    pub terminal_mode: bool,
-    // Name of Neovim's mode, from mode_change: "normal", "insert", "cmdline_normal", ...
-    pub mode_name: String,
+    pub mode: Mode,
     // Text an input method is composing, drawn at the cursor until it is committed.
     pub preedit: Option<Preedit>,
     pub busy: bool,
@@ -238,10 +225,9 @@ impl EditorState {
                     self.mark_all_dirty();
                 }
                 RedrawEvent::ModeInfoSet { modes, .. } => self.modes = modes.clone(),
-                RedrawEvent::ModeChange { name, mode_idx } => {
+                RedrawEvent::ModeChange { mode, mode_idx } => {
                     self.mode_idx = *mode_idx;
-                    self.terminal_mode = name == "terminal";
-                    self.mode_name.clone_from(name);
+                    self.mode.clone_from(mode);
                 }
                 RedrawEvent::BusyStart => self.busy = true,
                 RedrawEvent::BusyStop => self.busy = false,
@@ -506,16 +492,34 @@ mod tests {
     }
 
     #[test]
-    fn terminal_mode_follows_mode_change() {
+    fn mode_follows_mode_change() {
         let mut s = state(4, &["    "]);
         let mode = |name: &str| RedrawEvent::ModeChange {
-            name: name.into(),
+            mode: Mode::parse(name),
             mode_idx: 0,
         };
         s.apply(&[mode("terminal")]);
-        assert!(s.terminal_mode);
+        assert_eq!(s.mode, Mode::Terminal);
         s.apply(&[mode("normal")]);
-        assert!(!s.terminal_mode);
+        assert_eq!(s.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn modes_that_take_text() {
+        for name in [
+            "insert",
+            "replace",
+            "terminal",
+            "cmdline_normal",
+            "cmdline_insert",
+            "cmdline_replace",
+        ] {
+            assert!(Mode::parse(name).takes_text(), "{name}");
+        }
+        for name in ["normal", "visual", "operator", "cmdline_hover", "more"] {
+            assert!(!Mode::parse(name).takes_text(), "{name}");
+        }
+        assert_eq!(Mode::parse("more"), Mode::Other("more".into()));
     }
 
     #[test]

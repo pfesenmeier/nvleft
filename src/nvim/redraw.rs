@@ -50,7 +50,7 @@ pub enum RedrawEvent {
         modes: Vec<ModeInfo>,
     },
     ModeChange {
-        name: String,
+        mode: Mode,
         mode_idx: usize,
     },
     BusyStart,
@@ -110,6 +110,48 @@ pub enum CursorShape {
     Block,
     Horizontal,
     Vertical,
+}
+
+// Neovim's mode, from the long name `mode_change` gives.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Visual,
+    Operator,
+    // "insert"
+    Insert,
+    // "replace"
+    Replace,
+    // "cmdline_normal", "cmdline_insert", "cmdline_replace": typing on the
+    // command line.
+    Cmdline,
+    Terminal,
+    // Any other name ("cmdline_hover", "more", "showmatch", ...), kept for logs.
+    Other(String),
+}
+
+impl Mode {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "normal" => Self::Normal,
+            "visual" | "visual_select" => Self::Visual,
+            "operator" => Self::Operator,
+            "terminal" => Self::Terminal,
+            "cmdline_normal" | "cmdline_insert" | "cmdline_replace" => Self::Cmdline,
+            n if n.starts_with("insert") => Self::Insert,
+            n if n.starts_with("replace") => Self::Replace,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    // Modes that take text, where an input method should compose.
+    pub fn takes_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Insert | Self::Replace | Self::Cmdline | Self::Terminal
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +270,7 @@ fn parse_event(name: &str, tuple: Value) -> Result<RedrawEvent> {
             modes: a.array()?.into_iter().map(parse_mode_info).collect(),
         },
         "mode_change" => RedrawEvent::ModeChange {
-            name: a.string()?,
+            mode: Mode::parse(&a.string()?),
             mode_idx: a.u64()? as usize,
         },
         "busy_start" => RedrawEvent::BusyStart,
