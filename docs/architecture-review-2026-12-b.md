@@ -9,8 +9,8 @@ Numbering continues from the first review, so "candidate 5" still means the fram
 | # | Candidate | Strength | Status |
 |---|---|---|---|
 | 8 | Bug: a full atlas crashes the renderer | — | not started |
-| 9 | One preview pane module | Strong (top pick) | not started |
-| 10 | Window geometry as a value | Worth exploring (do with 9) | not started |
+| 9 | One preview pane module | Strong (top pick) | done |
+| 10 | Window geometry as a value | Worth exploring (do with 9) | done |
 | 5 | Frame plan separate from GPU submission (from the first review) | Strong (was: worth exploring) | not started |
 | 11 | Frame pacing as a pure policy | Worth exploring | not started |
 | 12 | Typed calls into nvim | Worth exploring | not started |
@@ -80,6 +80,15 @@ None of this is tested. The tests in `preview::tests` cover parsing, layout and 
 - layout is requested once per (text, parameters), and again when an image's size arrives
 - reattaching closes the pane and drops everything
 
+**Outcome:** `src/preview/pane.rs` holds `Pane`, App's only handle on the preview. `Preview` is now private to `preview`, with no `pub` fields.
+- `Pane` owns whether the pane is open and its width (`set_width`, `fraction`), the panel rect (`set_geometry`), the document, the scroll target and its easing (`tick`, `scroll`), when to lay out again, and the loading of the document's images into the `ImageStore`.
+- Its inputs are `on_nvim` (with `&mut ImageStore`), `on_msg`, `image_sized`, `set_look`, `wheel`, `click` and `reset`. It returns `Effect`s: `Resize`, `Redraw`, `GotoLine`, `OpenFile` and `OpenUrl`. `App::on_pane` carries them out, then calls `refresh_preview`.
+- `Look` holds the layout inputs that come from outside the pane: scale, text size, families, hinting and the editor's default colours. The pane builds `Params` only when an input changed (a `stale` flag), so a flush with nothing new no longer builds the image-size map. That covers the second item under "Smaller things noticed".
+- The renderer lost `panel_fraction`, `set_panel`, `panel_rect`, `grid_size`, `preview_scroll` and the scroll easing. `render` takes `Option<pane::Paint>` (rect, document, scroll), and `App` combines `Pane::tick` with `Renderer::animating`.
+- `Intent::PreviewScroll` lost its `height`, because the pane knows its own rect.
+- One behaviour change: an anchor click now stops one line of the preview's text above the heading. Before, it used the editor's text size.
+- Tests are in `preview::pane::tests`: opening and closing resize the grid; closing clears the preview images; a new width resizes only while open; a new path clears images and the manual scroll, and the same path keeps both; the wheel scrolls from the eased position and clamps; easing ends at the target; clicks scroll to an anchor less one line, open URLs and files, or send go-to-line; layout is requested once per input, and again for a new look, width or image size; an old layout or download is dropped; reattaching closes the pane and drops everything.
+
 ## 10. Window geometry as a value (Worth exploring, do with 9)
 
 **Files:**
@@ -95,6 +104,11 @@ None of this is tested. The tests in `preview::tests` cover parsing, layout and 
 **Tests:** the panel starts where the grid ends; a grid never has zero columns or rows; the bar width follows the cell width.
 
 This is small, and by the deletion test it mostly moves code. It is worth it as part of 9, which needs the panel rect without a renderer, and of 5.
+
+**Outcome:** `src/geometry.rs` holds `Geometry { surface, cell, panel }` with `grid_size`, `panel_rect` and `bar_width`. `scissor` stayed in the renderer, and `scale` was left out because no rule needs it.
+- `App::geometry` builds it from the renderer's surface and cell size and the pane's `fraction()`. `sync_grid_size` sends nvim its grid size and gives the pane its panel rect, both from the same value.
+- `pointer::Layout` holds a `Geometry` in place of `cell`, `grid` and `bar_width`. The panel rect comes from it, and `Panel` keeps only the scroll, the text size and the document. The pointer test for the panel now uses a geometry with a panel. The drag test, which had sent column 35 to a grid with 30 columns, now stops at column 29, nvim's last column.
+- Tests in `geometry::tests`: the panel starts where the grid ends, for a range of widths and fractions; without a panel the grid takes the whole width; a grid never has zero columns or rows; the bar width follows the cell width.
 
 ## 5. Frame plan separate from GPU submission (from the first review; now Strong)
 
@@ -168,7 +182,7 @@ This mainly helps locality. Take it only together with 5, when the frame plan's 
 ## Smaller things noticed
 
 - `app.rs` has a `request_redraw` helper, but 18 places still write `if let Some(window) = &self.window { window.request_redraw(); }`.
-- While the preview is open, `refresh_preview` runs on every flush and builds a new `Params`, including a `HashMap` of image sizes and the font family strings, just to compare it with the last one. It is cheap, but it is on the typing path. Candidate 9 can keep the parameters and update them when an input changes.
+- (Done with 9.) While the preview is open, `refresh_preview` runs on every flush and builds a new `Params`, including a `HashMap` of image sizes and the font family strings, just to compare it with the last one. It is cheap, but it is on the typing path. Candidate 9 can keep the parameters and update them when an input changes.
 - `NvimReattached` resets App's state by hand (state, images, preview, cell size, animations, panel, grid). `Pointer` is not reset, so a drag held across `:restart` keeps the old grid's id. This is harmless in practice.
 
 ## Domain glossary additions

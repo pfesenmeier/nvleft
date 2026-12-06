@@ -23,7 +23,7 @@ use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
 use crate::nvim::redraw::GridId;
-use crate::preview::Preview;
+use crate::preview::pane::Paint;
 use animation::{CursorAnimation, Region, Scrolling};
 use atlas::{Atlas, AtlasFull};
 use cells::{RowBuilder, RowContext, RowInstances};
@@ -87,7 +87,6 @@ pub struct Renderer {
     fades: Vec<TextFade>,
     text_slide: Duration,
     slides: Vec<TextSlide>,
-    panel_fraction: f32,
     atlas_epoch: u64,
     preview: PreviewPaint,
     images: ImagePipeline,
@@ -107,9 +106,6 @@ const WALLPAPER_FADE: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct PreviewPaint {
     key: Option<(usize, i64, [u32; 4], u64)>,
-    scroll: f32,
-    tick: Option<Instant>,
-    animating: bool,
     rects: Vec<Instance>,
     glyphs: Vec<Instance>,
     quads: Vec<(String, ImageQuad)>,
@@ -222,7 +218,6 @@ impl Renderer {
             fades: Vec::new(),
             text_slide: Duration::from_millis(config.text_slide_ms),
             slides: Vec::new(),
-            panel_fraction: 0.0,
             atlas_epoch: 0,
             preview: PreviewPaint::default(),
             images,
@@ -254,34 +249,6 @@ impl Renderer {
         )
     }
 
-    pub fn grid_size(&self) -> (u64, u64) {
-        let m = self.fonts.metrics;
-        let width = self.gpu.surface_config.width as f32 * (1.0 - self.panel_fraction);
-        let cols = (width / m.width).floor().max(1.0);
-        let rows = (self.gpu.surface_config.height as f32 / m.height)
-            .floor()
-            .max(1.0);
-        (cols as u64, rows as u64)
-    }
-
-    pub fn set_panel(&mut self, fraction: f32) {
-        if fraction != self.panel_fraction {
-            self.panel_fraction = fraction;
-            self.preview.key = None;
-            self.preview.tick = None;
-        }
-    }
-
-    pub fn panel_rect(&self) -> Option<[f32; 4]> {
-        if self.panel_fraction <= 0.0 {
-            return None;
-        }
-        let (cols, _) = self.grid_size();
-        let x = cols as f32 * self.fonts.metrics.width;
-        let (w, h) = self.surface_size();
-        Some([x, 0.0, (w as f32 - x).max(0.0), h as f32])
-    }
-
     pub fn scale(&self) -> f64 {
         self.scale
     }
@@ -299,10 +266,6 @@ impl Renderer {
             self.fonts.system.locale().to_string(),
             self.fonts.system.db().clone(),
         )
-    }
-
-    pub fn preview_scroll(&self) -> f32 {
-        self.preview.scroll
     }
 
     pub fn set_font(&mut self, request: FontRequest) -> bool {
@@ -421,7 +384,7 @@ impl Renderer {
         &mut self,
         state: &mut EditorState,
         images: &ImageStore,
-        preview: &Preview,
+        pane: Option<Paint>,
     ) -> Result<Option<FrameTimings>> {
         let start = Instant::now();
         let Frame::Ready(frame) = self.gpu.acquire()? else {
@@ -453,13 +416,13 @@ impl Renderer {
         }
 
         let order = state.draw_order();
-        if self.prepare_preview(preview, acquired).is_err()
+        if self.prepare_preview(pane.as_ref()).is_err()
             || self.update_rows(&order, state, images).is_err()
             || self.prepare_ui_images(images).is_err()
         {
             log::info!("atlas full, rebuilding");
             self.clear_atlas();
-            if self.prepare_preview(preview, acquired).is_err()
+            if self.prepare_preview(pane.as_ref()).is_err()
                 || self.update_rows(&order, state, images).is_err()
                 || self.prepare_ui_images(images).is_err()
             {
@@ -483,7 +446,7 @@ impl Renderer {
         self.instances.extend_from_slice(&self.ui_images);
         self.instances.extend_from_slice(&self.mcursors);
         self.ui_range = ui_start..self.instances.len() as u32;
-        self.assemble_preview();
+        self.assemble_preview(pane.as_ref().map(|p| p.rect));
         if self.assemble_preedit(state, images) {
             self.cursor_quad = None;
             self.cursor_text = 0..0;
@@ -492,7 +455,6 @@ impl Renderer {
             || cursor_moving
             || !self.fades.is_empty()
             || !self.slides.is_empty()
-            || self.preview.animating
             || self.floats_moving
             || self.bars.values().any(|b| b.fading(acquired));
         let rows = &self.rows;
@@ -847,10 +809,6 @@ impl Renderer {
 
     pub fn set_bar_hover(&mut self, hover: Option<(GridId, bool)>) {
         self.bar_hover = hover;
-    }
-
-    pub fn bar_width(&self) -> f32 {
-        (self.fonts.metrics.width * 0.55).round().max(4.0)
     }
 
     pub fn request_snapshot(&mut self, path: std::path::PathBuf) {
@@ -1220,7 +1178,7 @@ impl Renderer {
             {
                 let bar = BarCtx {
                     hover: self.bar_hover,
-                    width: self.bar_width(),
+                    width: crate::geometry::bar_width(m.width),
                     min: 2.0 * m.height,
                 };
                 push_scrollbar(
@@ -1336,37 +1294,17 @@ impl Renderer {
         !settled || fading
     }
 
-    fn prepare_preview(&mut self, preview: &Preview, now: Instant) -> Result<(), AtlasFull> {
-        let panel = self.panel_rect();
+    fn prepare_preview(&mut self, pane: Option<&Paint>) -> Result<(), AtlasFull> {
         let p = &mut self.preview;
-        p.animating = false;
-        let (Some(panel), Some(doc)) = (panel, preview.doc.as_ref().filter(|_| preview.open))
-        else {
+        let Some(&Paint { rect, doc, scroll }) = pane else {
             p.key = None;
             p.rects.clear();
             p.glyphs.clear();
             p.quads.clear();
-            p.tick = None;
             return Ok(());
         };
-        let [px, py, pw, ph] = panel;
-
-        let target = preview.target_scroll(ph);
-        let tau = self.scroll_duration.as_secs_f32() / 3.0;
-        match p.tick {
-            Some(tick) if tau > 0.0 => {
-                let dt = now.saturating_duration_since(tick).as_secs_f32();
-                p.scroll += (target - p.scroll) * (1.0 - (-dt / tau).exp());
-                if (target - p.scroll).abs() < 0.5 {
-                    p.scroll = target;
-                } else {
-                    p.animating = true;
-                }
-            }
-            _ => p.scroll = target,
-        }
-        p.tick = Some(now);
-        let scroll = p.scroll.round();
+        let [px, py, pw, ph] = rect;
+        let scroll = scroll.round();
 
         let key = (
             Arc::as_ptr(doc) as usize,
@@ -1433,8 +1371,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn assemble_preview(&mut self) {
-        let panel = self.panel_rect();
+    fn assemble_preview(&mut self, panel: Option<[f32; 4]>) {
         let p = &mut self.preview;
         p.panel = None;
         if p.key.is_none() {
