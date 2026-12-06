@@ -1,0 +1,193 @@
+# Architecture review, December 2026
+
+A survey of **deepening opportunities**: places where shallow modules could become deep ones. It was made at `9fec2e4` with Matt Pocock's `improve-codebase-architecture` skill. Later sessions can pick one candidate, then grill through it with the `grilling` and `domain-modeling` skills before changing any code.
+
+Vocabulary (from the `codebase-design` skill):
+
+- **Module**: anything with an interface and an implementation.
+- **Interface**: everything a caller must know, including types, invariants, ordering and error modes.
+- **Deep / shallow**: much behaviour behind a small interface, or an interface nearly as big as the implementation.
+- **Seam**: where an interface lives.
+- **Adapter**: a concrete thing that satisfies an interface at a seam.
+- **Leverage**: what callers gain from depth.
+- **Locality**: what maintainers gain from depth.
+
+The rule for seams: one adapter makes a hypothetical seam, two adapters make a real one.
+
+## Status
+
+| # | Candidate | Strength | Status |
+|---|---|---|---|
+| 0 | Bug: `:Nvright set ui-img` / `multicursor` | — | open |
+| 1 | One module per nvim-side extension | Strong | not started |
+| 2 | One option registry | Strong (top pick) | not started |
+| 3 | One image residency module | Strong | not started |
+| 4 | Pointer routing out of App | Strong | not started |
+| 5 | Frame plan separate from GPU submission | Worth exploring | not started |
+| 6 | Server lifecycle behind a port | Worth exploring | not started |
+| 7 | Desktop-shell seam for platform behaviour | Speculative | not started |
+
+Update this table as candidates are taken, rejected or done. If a candidate is rejected for a reason a future review would need to know, record it as an ADR in `docs/adr/`.
+
+## Overall finding
+
+`App` (`src/app.rs`, 1,852 lines, about 55 fields, 29 `cfg` blocks) is the only place where the nvim, editor, renderer, preview and kitty modules meet, so most features land in it as shotgun surgery. Of the commits that changed the busiest files, 11 changed `app.rs` together with `renderer/mod.rs`, `handler.rs` or `session.rs`. Tests exist only for pure helpers and parsers. `session.rs`, `handler.rs`, App's mouse handling and the stateful parts of `Renderer::render` have none. `EditorState` is the deepest module, with 12 tests, but every field is `pub` and App writes to `ui_images`, `images`, `marks`, `mcursors` and `preedit` directly.
+
+Busiest files by commit count: `app.rs` 23, `renderer/mod.rs` 15, `config.rs` 15, `nvim/session.rs` 14, `main.rs` 14, `nvim/handler.rs` 11, `editor/mod.rs` 8.
+
+## 0. Bug: two boolean options can't be set with `:Nvright set`
+
+`settings::OPTIONS` declares `ui-img` and `multicursor` as `Kind::Bool`, and `Config::set_flag` handles both. But `Config::set_value` (`src/config.rs:335`) only sends a fixed list of keys to `set_flag`: `floating-shadow | multigrid | blur | system-background | titlebar-colors | font-smoothing`. Both keys therefore fall through to `Config::set`, which has no case for them and fails with `unknown option`. The path is `App::set_option` (`src/app.rs:429`) → `config.set_value`.
+
+This was confirmed by reading the code, not by running the app. The test `every_option_has_a_value` only checks `get`.
+
+Quick fix: add the two keys to the list. The fix that stops this class of bug is candidate 2.
+
+## 1. One module per nvim-side extension (Strong)
+
+**Files:**
+- `nvim/session.rs` `install_lua`: 11 `exec_lua` calls, plus the consts `WHEEL`, `MCURSOR`, `DOCK` and `EXIT_WITH_*`
+- `nvim/handler.rs` `handle_notify` (12 `nvright_*` arms) and `handle_request`
+- `app.rs` `UserEvent` (26 variants) and `user_event` (around lines 1611–1733)
+- the `LUA` and `parse_notification` items in `scrollbar.rs`, `jumplist.rs`, `ui_img.rs`, `kitty.rs`, `preview/mod.rs`, `distros.rs` and `settings.rs`
+- the `*.lua` files
+
+**Problem:** every nvim-side feature has its code in 4–5 places: the Lua source, its install call, a handler arm, a `UserEvent` variant and an App arm.
+- Kitty graphics (8389151), the scrollbar (f8066dd), the jump list (1e9bf03), ui.img (6047bf1), multicursors (c34b177) and `:Nvright` (96363eb) each changed `handler.rs`, `session.rs` and `app.rs` together.
+- The `:connect` commit (5a5816c) had to switch `vim.rpcnotify` to `pcall(vim.rpcnotify, ...)` by hand in kitty.lua, mcursor.lua and ui_img.lua. "Hooks survive the UI leaving" is one invariant, but nothing holds it in one place.
+
+**Deepening:** each extension owns its Lua source, its install condition, the decoding of its notification and the domain event it produces. One shared Lua helper owns the channel and the safe-notify rule. The handler only routes a name to an extension, and App receives typed events.
+
+**Dependency category:** decoding is in-process; nvim is local-substitutable (headless nvim).
+
+**Tests:**
+- for each extension, "notification args in → event out"
+- every registered extension has a handler
+- optionally, a headless-nvim test that each hook installs and survives detach
+
+## 2. One option registry (Strong, top pick)
+
+**Files:**
+- `settings.rs` `OPTIONS`
+- `config.rs`: `set_flag` 316, `set_value` 335, `get` 349, `reset` 398, `set` 438
+- `app.rs` `set_option` 429–501, which applies live side effects by matching on option names
+- `Renderer::apply_config`
+
+**Problem:** each option name is a string literal in up to 7 places. For example, `"blur"` appears at config.rs 324, 337, 378 and 416, settings.rs 41, and app.rs 469 and 472. Adding `:Nvright` touched 12 files, and the duplication produced bug 0.
+
+**Deepening:** one descriptor per option that holds its kind, parsing, `get`, `reset` and TOML serialisation. `Config::set` returns a "what changed" set (font, wallpaper, panel, window chrome, renderer timings), and App applies that set in one place, with no string matching.
+
+**Dependency category:** in-process.
+
+**Tests:** a table test over every entry in `OPTIONS`: parse a sample value, read it back with `get`, reset it, and check the TOML line. Bug 0 fails this test.
+
+## 3. One image residency module (Strong)
+
+**Files:**
+- `kitty.rs` `Kitty` (`fit`, `load_bytes`, `forget`, `feed` → `Outcome`)
+- `EditorState.images` / `.ui_images`
+- `Renderer.kitty_images` (absent / pending / ready), `take_missing_images`, `add_image`, `forget_images`, `images_moved`, `atlas.forget_images`
+- preview `take_wanted` / `take_uploaded`
+- `app.rs`: `on_ui_img` 1015, `on_kitty` 1050, the `RedrawRequested` pull loop around 1556–1566, the `KittyFitted` arm, and the `NvimReattached` reset around 1624–1639
+
+**Problem:** one image's life spans 3 owners. Forgetting an image takes `kitty.forget`, removing it from `state.ui_images`, and `renderer.forget_images`, and App repeats this by hand in two places. Fitting is a pull loop: render → `take_missing_images` → `kitty.fit` → worker → `KittyFitted` → `add_image` → `rows.clear()`. Preview textures use a second, parallel pull protocol, which e328858 had to change in both the renderer and App.
+
+**Deepening:** an image store. Its interface takes image data, placements and forget-by-id or forget-all, and returns fitted drawables on demand. It owns decoding, fitting, residency and eviction. Only the GPU upload sits behind an adapter.
+
+**Dependency category:** in-process plus a worker thread; GPU upload as an adapter.
+
+**Tests:**
+- a forgotten image is never drawn
+- fitting is requested once
+- reattach drops everything
+
+None of these need a GPU.
+
+## 4. Pointer routing out of App (Strong)
+
+**Files:** `app.rs`
+- `mouse_cell` 1072, `send_mouse` 1084, `window_rect`, `bar_at`, `set_bar_hover`, `drag_bar`, `link_under_mouse`, `follow`
+- `on_mouse_button` 1194–1260, `on_mouse_move`, `update_pointer`, `on_wheel` 1312–1366
+- about 14 fields: `mouse`, `dragging`, `drag_grid`, `bar_hover`, `bar_drag`, `bar_sent`, `link_click`, `pointer_on_link`, `scroll_accum`, `zoom_accum`, `wheel_lines`, `last_mouse_cell`, …
+
+**Problem:** a press goes through five priority rules: scrollbar drag, Ctrl+click link, preview panel, nvim mouse with the multigrid `drag_grid` offset, and wheel/zoom accumulation. These rules read Renderer getters (`cell_size`, `bar_width`, `panel_rect`) and EditorState fields (`grid_at`, `placements`, `viewports`). Only `scrollbar::top_at` and `links::at` have tests; the routing between them has none.
+
+**Deepening:** a pointer module. It takes pixel events plus a read-only layout snapshot and returns intents: `NvimMouse`, `ScrollbarTo`, `FollowLink`, `PreviewClick`, `Zoom` and `SetCursorIcon`. App carries out the intents.
+
+**Dependency category:** in-process.
+
+**Tests:** scripted gestures, for example:
+- a drag that starts on the scrollbar never sends nvim input
+- wheel fractions add up to a whole notch
+- a multigrid drag that leaves its grid keeps the offset it started with
+
+## 5. Frame plan separate from GPU submission (Worth exploring)
+
+**Files:** `renderer/mod.rs`
+- `Renderer`: about 55 fields, 35 pub methods
+- `render` 414–616 mixes animation bookkeeping (`scrolling`, `fades`, `slides`, `float_since` / `float_group`, `backdrop_level`, bar fades) with wgpu passes
+- `assemble` 948–1337
+- `open_floats` 805
+
+**Problem:** the behaviour users notice can only be exercised with a wgpu surface: the float fade, which skips floats that open at the cursor (82897db); the text fade and slide; scroll animation; and the `animating` flag that drives vsync. Only the leaf math in `animation.rs` has tests.
+
+**Deepening:** a frame plan module. It takes editor changes and the current time, owns the animation clocks, and returns instances, segments and `animating`. The renderer keeps the atlas, pipelines, passes and readback.
+
+**Dependency category:** in-process; GPU local-substitutable but not needed for most tests.
+
+**Tests:** step a fake clock and check:
+- the float alpha
+- the slide offset ends at zero
+- `animating` turns false
+- a float that opens at the cursor is not animated
+
+## 6. Server lifecycle behind a port (Worth exploring)
+
+**Files:**
+- `nvim/session.rs` `session` 36–190: loop state `first_server`, `bridged`, `tie_to_gui`, `leave_on_quit`; `Outcome`; `KeptServer::close`
+- `handler.rs` `Handoff` / `detached`
+- `app.rs` `NvimReattached` around 1624
+
+**Problem:** the rules for start, `:restart`, `:connect`, leave and quit are a state machine of three booleans woven into async I/O. Neither file has tests, and the orphaned-server fix (916c7f2) was found by using the app. Reattaching resets 6 things in App by hand.
+
+**Deepening:** a pure lifecycle machine (event → action) driven through a `ServerConn` port. nvim-rs plus the bridge is the production adapter, and a fake is the test adapter. One "reset for new server" call goes to the other modules.
+
+**Dependency category:** ports & adapters.
+
+**Tests:** scenario tables, for example:
+- connect, connect back, close the window → the first server gets SIGTERM
+- restart, then leave → untie and keep it running
+
+## 7. Desktop-shell seam for platform behaviour (Speculative)
+
+**Files:**
+- `app.rs`: 29 `cfg` blocks, including `init` 243–323, `on_badge`, `update_titlebar`, `exiting` 1594, the `Recent` arm, `ctrl_down` and `mac_option_as_alt`
+- `window_state.rs`, `macos.rs`, `jumplist.rs`
+- `clipboard.rs` (10 `cfg`), `nvim/launch.rs` (10 `cfg`)
+
+**Problem:** the macOS port (75ed895) touched 16 files. Rules such as the titlebar colour (from colorscheme, dark mode and opacity) sit inside `#[cfg(macos)]` blocks, so they can't be tested on other platforms.
+
+**Deepening:** one shell module whose pure decisions are shared, with one adapter per OS plus a recording adapter for tests.
+
+**Dependency category:** ports & adapters.
+
+## Domain glossary (draft)
+
+There is no `GLOSSARY.md` yet. These terms come from the code; promote them when a candidate is taken up.
+
+- **grid**: a Neovim ext_linegrid surface (`GridId`, `MAIN_GRID` = 1). With multigrid there is one per window, float and message area.
+- **cell / row**: `Cell{text, hl}`, `Row{id, cells, dirty}`.
+- **redraw batch**: the `RedrawEvent`s up to `Flush`, sent as `UserEvent::Redraw`.
+- **placement**: where a grid sits (row, col, layer = Window or Float). Different from a *kitty placement*.
+- **float**: a floating window grid; it fades in and casts a shadow.
+- **viewport / marks**: per-window scroll state; scrollbar marks for search, diagnostics and git.
+- **session / server / bridge**: the nvim process the window is attached to. `:restart` and `:connect` hand off to a new server through the bridge.
+- **first server**: the server this window started. It is kept after `:connect` (`KeptServer`).
+- **handoff / detached**: the state shared between the handler and the session loop during `:connect`.
+- **nvim-side Lua**: code installed by `install_lua`. It calls back through `nvright_*` notifications.
+- **preview / panel**: the markdown preview pane on the right.
+- **kitty graphics**: snacks.image pictures sent through the kitty protocol and fitted to cell boxes (`FitKey`, `Fitted`).
+- **ui.img**: images from Neovim 0.13's `vim.ui.img`.
+- **wallpaper**: the background image under the text.
+- **jump list / recent**: recent files in the OS jump list or Dock.
+- **Nvright option**: an entry in `settings::OPTIONS`, editable live with `:Nvright`.
