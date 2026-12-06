@@ -23,6 +23,7 @@ use crate::latency::Latency;
 use crate::links::Link;
 use crate::nvim::redraw::RedrawEvent;
 use crate::nvim::{NvimCommand, NvimEvent};
+use crate::platform;
 use crate::pointer::{self, Intent, Pointer};
 use crate::preview::layout::Params;
 use crate::preview::{ImageSource, LinkTarget, Preview, PreviewEvent, PreviewMsg};
@@ -73,7 +74,6 @@ pub struct App {
     appearance: Option<winit::window::Theme>,
     focused: bool,
     errors: u64,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     titlebar: Option<Option<u32>>,
     ime_area: Option<[f32; 4]>,
     pointer: Pointer,
@@ -211,11 +211,6 @@ impl App {
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
             .with_visible(false)
             .with_active(!self.config.hidden);
-        #[cfg(windows)]
-        if self.config.hidden {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs = attrs.with_skip_taskbar(true);
-        }
         let mut maximized = false;
         if let Some(saved) = WindowState::load().filter(|_| !self.config.hidden) {
             let visible = event_loop.available_monitors().any(|m| {
@@ -230,31 +225,17 @@ impl App {
             }
             self.geometry = Some(saved);
         }
-        #[cfg(windows)]
-        if self.config.opacity < 1.0 {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs = attrs.with_no_redirection_bitmap(true);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs = attrs
-                .with_transparent(self.config.opacity < 1.0)
-                .with_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
-        }
-        let window = Arc::new(event_loop.create_window(with_icon(attrs))?);
-        #[cfg(target_os = "macos")]
-        if !self.config.hidden {
-            crate::macos::set_menu();
-        }
+        let attrs = platform::window_attributes(attrs, &self.config);
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        platform::window_created(&self.config);
         if self.config.blur {
             if self.config.opacity < 1.0 {
-                crate::window_state::set_blur(&window, true);
+                platform::set_blur(&window, true);
             } else {
                 log::warn!("blur needs opacity < 1, nothing to see through");
             }
         }
-        self.cloaked = crate::window_state::set_cloaked(&window, true);
+        self.cloaked = platform::set_cloaked(&window, true);
         if self.cloaked {
             if maximized {
                 window.set_maximized(true);
@@ -266,10 +247,7 @@ impl App {
         let fonts = self.fonts.take().context("fonts already taken")?;
         let request = self.font_request();
         let renderer = Renderer::new(window.clone(), &self.config, fonts, request)?;
-        // macOS sends no redraw events to a hidden window, so waiting for the
-        // first frame before showing it would keep it hidden forever.
-        #[cfg(target_os = "macos")]
-        if !self.config.hidden {
+        if platform::SHOW_BEFORE_FIRST_FRAME && !self.config.hidden {
             window.set_visible(true);
         }
         window.request_redraw();
@@ -301,8 +279,7 @@ impl App {
         if !(presented && sized && settled) && waited < MAX_HIDDEN {
             return;
         }
-        if !self.config.hidden && !(self.cloaked && crate::window_state::set_cloaked(window, false))
-        {
+        if !self.config.hidden && !(self.cloaked && platform::set_cloaked(window, false)) {
             window.set_visible(true);
         }
         if presented && sized && settled {
@@ -439,7 +416,7 @@ impl App {
                 if let Some(window) = &self.window
                     && self.config.opacity < 1.0
                 {
-                    crate::window_state::set_blur(window, self.config.blur);
+                    platform::set_blur(window, self.config.blur);
                 }
             }
             Effect::PanelWidth => {
@@ -456,12 +433,8 @@ impl App {
             Effect::Titlebar => self.update_titlebar(),
             Effect::Appearance => self.send_appearance(),
             Effect::OptionAsAlt => {
-                #[cfg(target_os = "macos")]
-                {
-                    use winit::platform::macos::WindowExtMacOS;
-                    if let Some(window) = &self.window {
-                        window.set_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
-                    }
+                if let Some(window) = &self.window {
+                    platform::set_option_as_alt(window, self.config.option_as_alt);
                 }
             }
         }
@@ -506,15 +479,8 @@ impl App {
                 Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
                 None => renderer.text_size_px(),
             },
-            family: self.config.preview_font.clone().or_else(|| {
-                if cfg!(windows) {
-                    Some("Segoe UI".to_string())
-                } else if cfg!(target_os = "macos") {
-                    Some("Helvetica Neue".to_string())
-                } else {
-                    None
-                }
-            }),
+            family: (self.config.preview_font.clone())
+                .or_else(|| platform::PREVIEW_FONT.map(str::to_string)),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
             theme: self.preview.theme(defaults.fg, defaults.bg),
@@ -588,12 +554,9 @@ impl App {
                 }
             }
             NvimEvent::Recent(event) if !self.config.hidden => {
-                #[cfg(target_os = "macos")]
-                {
-                    let (crate::jumplist::RecentEvent::File(e)
-                    | crate::jumplist::RecentEvent::Dir(e)) = &event;
-                    crate::macos::note_recent(&e.path);
-                }
+                let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
+                    &event;
+                platform::note_recent(&e.path);
                 let recent = self
                     .recent
                     .get_or_insert_with(crate::jumplist::Recent::load);
@@ -827,11 +790,9 @@ impl App {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn on_badge(&mut self, errors: u64, percent: Option<u8>) {
-        #[cfg(target_os = "macos")]
         if !self.config.hidden {
-            crate::macos::set_badge(&badge_label(errors, percent));
+            platform::set_badge(errors, percent);
         }
         if errors > self.errors {
             self.attention();
@@ -839,23 +800,19 @@ impl App {
         self.errors = errors;
     }
 
-    // Paints the macOS title bar in Neovim's background, when its text stays
-    // readable: a dark background in dark mode, a light one in light mode.
+    // Paints the title bar in Neovim's background, where the OS lets us.
     fn update_titlebar(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            let Some(window) = &self.window else { return };
-            let bg = self.state.hl.defaults().bg;
-            let dark_mode = self.appearance == Some(winit::window::Theme::Dark);
-            let wanted = (self.config.titlebar
-                && self.config.opacity >= 1.0
-                && !self.state.grids.is_empty()
-                && is_dark(bg) == dark_mode)
-                .then_some(bg);
-            if self.titlebar != Some(wanted) {
-                self.titlebar = Some(wanted);
-                crate::macos::set_titlebar(window, wanted);
-            }
+        let Some(window) = &self.window else { return };
+        let wanted = platform::titlebar_color(platform::TitlebarInputs {
+            enabled: self.config.titlebar,
+            opacity: self.config.opacity,
+            drawn: !self.state.grids.is_empty(),
+            background: self.state.hl.defaults().bg,
+            dark_mode: self.appearance == Some(winit::window::Theme::Dark),
+        });
+        if self.titlebar != Some(wanted) {
+            self.titlebar = Some(wanted);
+            platform::set_titlebar(window, wanted);
         }
     }
 
@@ -1304,7 +1261,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::DroppedFile(path) => {
-                let split = ctrl_down(self.mods.primary());
+                let split = platform::ctrl_down(self.mods.primary());
                 self.open_path(path, split);
             }
             WindowEvent::CloseRequested => {
@@ -1378,14 +1335,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.config.hidden {
             return;
         }
-        #[cfg(windows)]
-        let geometry = crate::window_state::normal_placement(window);
-        #[cfg(not(windows))]
-        let geometry = self.geometry.map(|g| WindowState {
-            maximized: window.is_maximized(),
-            ..g
-        });
-        if let Some(geometry) = geometry {
+        if let Some(geometry) = platform::saved_geometry(window, self.geometry) {
             geometry.save();
         }
     }
@@ -1467,17 +1417,6 @@ impl ApplicationHandler<UserEvent> for App {
 
 const MAX_KEY_WAIT: Duration = Duration::from_millis(50);
 
-#[cfg(windows)]
-fn ctrl_down(_tracked: bool) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
-    unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
-}
-
-#[cfg(not(windows))]
-fn ctrl_down(tracked: bool) -> bool {
-    tracked
-}
-
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 
 fn font_request(config: &Config, state: &EditorState, zoom: f32) -> FontRequest {
@@ -1512,73 +1451,4 @@ fn refresh_interval(window: &Window) -> Duration {
         .map_or(Duration::from_micros(16_667), |mhz| {
             Duration::from_nanos(1_000_000_000_000 / mhz as u64)
         })
-}
-
-#[cfg(windows)]
-fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-    use winit::window::Icon;
-
-    match (Icon::from_resource(1, None), Icon::from_resource(1, None)) {
-        (Ok(window_icon), Ok(taskbar_icon)) => attrs
-            .with_window_icon(Some(window_icon))
-            .with_taskbar_icon(Some(taskbar_icon)),
-        (Err(err), _) | (_, Err(err)) => {
-            log::warn!("icon not loaded: {err}");
-            attrs
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    attrs
-}
-
-#[cfg(target_os = "macos")]
-fn mac_option_as_alt(keys: crate::input::OptionAsAlt) -> winit::platform::macos::OptionAsAlt {
-    use crate::input::OptionAsAlt as Keys;
-    use winit::platform::macos::OptionAsAlt;
-    match keys {
-        Keys::None => OptionAsAlt::None,
-        Keys::Left => OptionAsAlt::OnlyLeft,
-        Keys::Right => OptionAsAlt::OnlyRight,
-        Keys::Both => OptionAsAlt::Both,
-    }
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn badge_label(errors: u64, percent: Option<u8>) -> String {
-    match (percent, errors) {
-        (Some(p), _) => format!("{p}%"),
-        (None, 0) => String::new(),
-        (None, n) => n.to_string(),
-    }
-}
-
-// Relative luminance below the middle grey.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn is_dark(rgb: u32) -> bool {
-    let c = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
-    0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0) < 0.5
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn badge_shows_progress_then_errors() {
-        assert_eq!(badge_label(3, Some(40)), "40%");
-        assert_eq!(badge_label(3, None), "3");
-        assert_eq!(badge_label(0, None), "");
-    }
-
-    #[test]
-    fn dark_backgrounds() {
-        assert!(is_dark(0x1e1e2e));
-        assert!(!is_dark(0xeff1f5));
-        assert!(is_dark(0x707070));
-        assert!(!is_dark(0x909090));
-    }
 }
