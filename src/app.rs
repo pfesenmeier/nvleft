@@ -547,7 +547,8 @@ impl App {
                     "_G.nvright_preview.open_file(...)".into(),
                     vec![path.into()],
                 )),
-                pane::Effect::OpenUrl(url) => crate::preview::open_url(&url),
+                // Through the same code as a URL in the grid.
+                pane::Effect::OpenUrl(url) => self.follow(MAIN_GRID, Link::Url(url)),
             }
         }
         self.reconcile();

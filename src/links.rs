@@ -92,8 +92,12 @@ pub fn open_url(url: &str) {
         } else {
             "xdg-open"
         };
-        if let Err(err) = std::process::Command::new(opener).arg(url).spawn() {
-            log::warn!("{opener} {url}: {err}");
+        match std::process::Command::new(opener).arg(url).spawn() {
+            // Reaped, so it doesn't linger as a zombie until nvright exits.
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(err) => log::warn!("{opener} {url}: {err}"),
         }
     }
 }
