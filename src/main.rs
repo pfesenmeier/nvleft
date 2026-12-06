@@ -14,6 +14,7 @@ mod latency;
 mod links;
 mod nvim;
 mod os_events;
+mod pointer;
 #[cfg(target_os = "macos")]
 mod macos;
 mod preview;
