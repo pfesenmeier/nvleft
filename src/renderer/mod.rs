@@ -19,7 +19,7 @@ use winit::window::Window;
 
 use crate::config::Config;
 use crate::editor::{Cell, CellText, EditorState, GridChange, Layer, MAIN_GRID, Row};
-use crate::kitty::{FitKey, Fitted};
+use crate::images::ImageStore;
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
 use crate::nvim::redraw::GridId;
@@ -48,7 +48,8 @@ pub struct Renderer {
     pipeline: CellPipeline,
     builder: RowBuilder,
     rows: HashMap<u64, (u64, Arc<RowInstances>)>,
-    kitty_images: HashMap<FitKey, Option<Arc<Fitted>>>,
+    // The image store's revision the cached rows were built at.
+    images_seen: u64,
     frame: u64,
     instances: Vec<Instance>,
     segments: Vec<Segment>,
@@ -179,7 +180,7 @@ impl Renderer {
             pipeline,
             builder: RowBuilder::default(),
             rows: HashMap::new(),
-            kitty_images: HashMap::new(),
+            images_seen: 0,
             frame: 0,
             instances: Vec::new(),
             segments: Vec::new(),
@@ -414,6 +415,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         state: &mut EditorState,
+        images: &ImageStore,
         preview: &Preview,
     ) -> Result<Option<FrameTimings>> {
         let start = Instant::now();
@@ -435,6 +437,11 @@ impl Renderer {
         self.preedit_range = 0..0;
         self.cursor_cell = None;
         self.mcursors.clear();
+        if images.revision() != self.images_seen {
+            self.images_seen = images.revision();
+            self.rows.clear();
+            self.atlas.drop_dead_images();
+        }
         self.process_changes(state, acquired);
         if !state.grids.is_empty() {
             self.background = state.hl.defaults().bg;
@@ -442,14 +449,14 @@ impl Renderer {
 
         let order = state.draw_order();
         if self.prepare_preview(preview, acquired).is_err()
-            || self.update_rows(&order, state).is_err()
-            || self.prepare_ui_images(state).is_err()
+            || self.update_rows(&order, state, images).is_err()
+            || self.prepare_ui_images(images).is_err()
         {
             log::info!("atlas full, rebuilding");
             self.clear_atlas();
             if self.prepare_preview(preview, acquired).is_err()
-                || self.update_rows(&order, state).is_err()
-                || self.prepare_ui_images(state).is_err()
+                || self.update_rows(&order, state, images).is_err()
+                || self.prepare_ui_images(images).is_err()
             {
                 log::error!("the visible glyphs do not fit in the atlas");
             }
@@ -472,7 +479,7 @@ impl Renderer {
         self.instances.extend_from_slice(&self.mcursors);
         self.ui_range = ui_start..self.instances.len() as u32;
         self.assemble_preview();
-        if self.assemble_preedit(state) {
+        if self.assemble_preedit(state, images) {
             self.cursor_quad = None;
             self.cursor_text = 0..0;
         }
@@ -621,7 +628,7 @@ impl Renderer {
 
     // Draws the text an input method is composing over the cursor, underlined,
     // with a bar at its caret. Returns whether there was any.
-    fn assemble_preedit(&mut self, state: &mut EditorState) -> bool {
+    fn assemble_preedit(&mut self, state: &mut EditorState, images: &ImageStore) -> bool {
         use unicode_segmentation::UnicodeSegmentation;
         use unicode_width::UnicodeWidthStr;
 
@@ -663,8 +670,7 @@ impl Renderer {
             metrics: self.fonts.metrics,
             queue: &self.gpu.queue,
             paint_default_bg: true,
-            placements: &state.images,
-            images: &self.kitty_images,
+            images,
         };
         let mut out = RowInstances::default();
         if self
@@ -696,29 +702,14 @@ impl Renderer {
         true
     }
 
-    fn prepare_ui_images(&mut self, state: &EditorState) -> Result<(), AtlasFull> {
+    fn prepare_ui_images(&mut self, images: &ImageStore) -> Result<(), AtlasFull> {
         self.ui_images.clear();
         let m = self.fonts.metrics;
-        let mut imgs: Vec<_> = state.ui_images.values().collect();
-        imgs.sort_by_key(|img| img.opts.zindex);
-        for img in imgs {
-            let Some((w, h)) = img.box_px((m.width, m.height)) else {
-                continue;
-            };
-            let key = (img.key, w, h);
-            let Some(entry) = self.kitty_images.get(&key) else {
-                self.builder.missing.push(key);
-                continue;
-            };
-            let Some(fitted) = entry else {
-                continue;
-            };
-            let ag = self.atlas.get_image(key, fitted, &self.gpu.queue)?;
-            let x = (img.opts.col - 1) as f32 * m.width + fitted.x as f32;
-            let y = (img.opts.row - 1) as f32 * m.height + fitted.y as f32;
+        for img in images.ui((m.width, m.height)) {
+            let ag = self.atlas.get_image(&img.image, &self.gpu.queue)?;
             self.ui_images.push(Instance {
-                pos: [x, y],
-                size: [fitted.width as f32, fitted.height as f32],
+                pos: [img.x, img.y],
+                size: [img.image.width as f32, img.image.height as f32],
                 uv: [ag.uv[0] as f32, ag.uv[1] as f32],
                 color: u32::MAX,
                 kind: pipeline::KIND_COLOR,
@@ -770,35 +761,6 @@ impl Renderer {
             since: Instant::now(),
             quad: None,
         });
-        self.rows.clear();
-    }
-
-    pub fn take_missing_images(&mut self) -> Vec<FitKey> {
-        let mut missing = std::mem::take(&mut self.builder.missing);
-        missing.sort_unstable();
-        missing.dedup();
-        missing.retain(|key| !self.kitty_images.contains_key(key));
-        for key in &missing {
-            self.kitty_images.insert(*key, None);
-        }
-        missing
-    }
-
-    pub fn add_image(&mut self, key: FitKey, image: Arc<Fitted>) {
-        if let Some(entry) = self.kitty_images.get_mut(&key) {
-            *entry = Some(image);
-            self.rows.clear();
-        }
-    }
-
-    pub fn forget_images(&mut self, ids: Option<&[u32]>) {
-        self.kitty_images
-            .retain(|key, _| ids.is_some_and(|ids| !ids.contains(&key.0)));
-        self.atlas.forget_images(ids);
-        self.rows.clear();
-    }
-
-    pub fn images_moved(&mut self) {
         self.rows.clear();
     }
 
@@ -910,7 +872,12 @@ impl Renderer {
         }
     }
 
-    fn update_rows(&mut self, order: &[Placed], state: &EditorState) -> Result<(), AtlasFull> {
+    fn update_rows(
+        &mut self,
+        order: &[Placed],
+        state: &EditorState,
+        images: &ImageStore,
+    ) -> Result<(), AtlasFull> {
         for &(id, _, _) in order {
             let floating = state
                 .placements
@@ -923,8 +890,7 @@ impl Renderer {
                 queue: &self.gpu.queue,
                 paint_default_bg: id != MAIN_GRID
                     && ((self.opacity >= 1.0 && self.wallpaper.is_none()) || floating),
-                placements: &state.images,
-                images: &self.kitty_images,
+                images,
             };
             for row in &state.grids[&id].rows {
                 let (used, instances) = self.rows.entry(row.id).or_default();

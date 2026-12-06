@@ -6,6 +6,7 @@ mod clipboard;
 mod config;
 mod distros;
 mod editor;
+mod images;
 mod input;
 mod jumplist;
 mod kitty;

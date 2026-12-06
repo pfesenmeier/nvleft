@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use cosmic_text::CacheKey;
 
 use super::boxdraw;
-use crate::kitty::{FitKey, Fitted};
+use std::sync::{Arc, Weak};
+
+use crate::images::Fitted;
 use super::font::{CellMetrics, Fonts};
 use super::raster::{Coverage, RasterGlyph, Rasterizer};
 
@@ -27,7 +29,8 @@ pub struct Atlas {
     pub view: wgpu::TextureView,
     glyphs: HashMap<CacheKey, Option<AtlasGlyph>>,
     drawn: HashMap<char, AtlasGlyph>,
-    images: HashMap<FitKey, AtlasGlyph>,
+    // Keyed by address; an entry whose picture the image store dropped is stale.
+    images: HashMap<usize, (Weak<Fitted>, AtlasGlyph)>,
     cursor_x: u32,
     cursor_y: u32,
     shelf_height: u32,
@@ -108,11 +111,13 @@ impl Atlas {
 
     pub fn get_image(
         &mut self,
-        key: FitKey,
-        image: &Fitted,
+        image: &Arc<Fitted>,
         queue: &wgpu::Queue,
     ) -> Result<AtlasGlyph, AtlasFull> {
-        if let Some(glyph) = self.images.get(&key) {
+        let key = Arc::as_ptr(image) as usize;
+        if let Some((weak, glyph)) = self.images.get(&key)
+            && weak.strong_count() > 0
+        {
             return Ok(*glyph);
         }
         let glyph = self.upload_rgba(&image.rgba, image.width, image.height, queue)?;
@@ -120,13 +125,14 @@ impl Atlas {
             coverage: Coverage::Color,
             ..glyph
         };
-        self.images.insert(key, glyph);
+        self.images.insert(key, (Arc::downgrade(image), glyph));
         Ok(glyph)
     }
 
-    pub fn forget_images(&mut self, ids: Option<&[u32]>) {
-        self.images
-            .retain(|key, _| ids.is_some_and(|ids| !ids.contains(&key.0)));
+    // Forgets pictures nothing holds any more. Their space comes back when the
+    // atlas is next rebuilt.
+    pub fn drop_dead_images(&mut self) {
+        self.images.retain(|_, (weak, _)| weak.strong_count() > 0);
     }
 
     fn upload(

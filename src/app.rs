@@ -22,7 +22,7 @@ use crate::nvim::{NvimCommand, NvimEvent};
 use crate::nvim::redraw::RedrawEvent;
 use crate::preview::layout::{Document, Params};
 use crate::clipboard::Clip;
-use crate::kitty::{FitKey, Fitted, Kitty};
+use crate::images::{FitKey, Fitted, ImageStore};
 use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
@@ -44,7 +44,7 @@ pub enum UserEvent {
     #[cfg_attr(not(windows), allow(dead_code))]
     Snapshot(u64),
     PreviewMsg(PreviewMsg),
-    KittyFitted(FitKey, Arc<Fitted>),
+    ImageFitted(FitKey, Arc<Fitted>),
     JumpListRemoved(Vec<String>),
     Wallpaper(Result<image::RgbaImage, String>),
     Settings(SettingsRequest, tokio::sync::oneshot::Sender<rmpv::Value>),
@@ -100,7 +100,7 @@ pub struct App {
     hidden_since: Option<Instant>,
     cloaked: bool,
     preview: Preview,
-    kitty: Kitty,
+    images: ImageStore,
     cell_sent: Option<(f32, f32)>,
 }
 
@@ -157,9 +157,9 @@ impl App {
         let preview = Preview::new(Arc::new(move |msg| {
             let _ = preview_proxy.send_event(UserEvent::PreviewMsg(msg));
         }));
-        let kitty_proxy = proxy.clone();
-        let kitty = Kitty::new(move |key, image| {
-            let _ = kitty_proxy.send_event(UserEvent::KittyFitted(key, image));
+        let images_proxy = proxy.clone();
+        let images = ImageStore::spawn(move |key, image| {
+            let _ = images_proxy.send_event(UserEvent::ImageFitted(key, image));
         });
         let jump_proxy = proxy.clone();
         let vsync = VSync::new(proxy)
@@ -208,7 +208,7 @@ impl App {
             hidden_since: Some(Instant::now()),
             cloaked: false,
             preview,
-            kitty,
+            images,
             cell_sent: None,
         }
     }
@@ -603,9 +603,16 @@ impl App {
     fn on_nvim(&mut self, event: NvimEvent) {
         match event {
             NvimEvent::Preview(event) => self.on_preview(event),
-            NvimEvent::Kitty(crate::kitty::Event::Data(data)) => self.on_kitty(&data),
-            NvimEvent::Kitty(crate::kitty::Event::Distro(distro)) => self.kitty.set_distro(distro),
-            NvimEvent::UiImg(event) => self.on_ui_img(event),
+            NvimEvent::Kitty(event) => {
+                if self.images.on_kitty(event) {
+                    self.request_redraw();
+                }
+            }
+            NvimEvent::UiImg(event) => {
+                if self.images.on_ui_img(event) {
+                    self.request_redraw();
+                }
+            }
             NvimEvent::MultiCursors(cells) => {
                 self.state.mcursors = cells;
                 if let Some(window) = &self.window {
@@ -1059,59 +1066,6 @@ impl App {
             "vim.g.nvright_cell = { ... }".into(),
             vec![cell.0.into(), cell.1.into()],
         ));
-    }
-
-    fn on_ui_img(&mut self, event: crate::ui_img::Event) {
-        use crate::ui_img::{Event, UiImage, image_key};
-        let mut gone = Vec::new();
-        match event {
-            Event::Set { id, opts, data: Some(data) } => {
-                let key = image_key(id);
-                let natural = crate::ui_img::natural_size(&data);
-                if natural.is_none() {
-                    log::warn!("vim.ui.img: image {id} has no readable size");
-                }
-                self.kitty.load_bytes(key, data);
-                self.state.ui_images.insert(id, UiImage { key, opts, natural });
-            }
-            Event::Set { id, opts, data: None } => {
-                if let Some(img) = self.state.ui_images.get_mut(&id) {
-                    img.opts = opts;
-                }
-            }
-            Event::Del(Some(id)) => gone.extend(self.state.ui_images.remove(&id)),
-            Event::Del(None) => gone.extend(std::mem::take(&mut self.state.ui_images).into_values()),
-        }
-        for img in &gone {
-            self.kitty.forget(img.key);
-        }
-        if let Some(renderer) = &mut self.renderer
-            && !gone.is_empty()
-        {
-            let keys: Vec<u32> = gone.iter().map(|img| img.key).collect();
-            renderer.forget_images(Some(&keys));
-        }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
-
-    fn on_kitty(&mut self, data: &[u8]) {
-        let outcome = self.kitty.feed(data, &mut self.state.images);
-        let Some(renderer) = &mut self.renderer else {
-            return;
-        };
-        if !outcome.forget.is_empty() {
-            renderer.forget_images(Some(&outcome.forget));
-        }
-        if outcome.placements_changed {
-            renderer.images_moved();
-        }
-        if let Some(window) = &self.window
-            && (outcome.placements_changed || !outcome.forget.is_empty())
-        {
-            window.request_redraw();
-        }
     }
 
     fn send(&self, cmd: NvimCommand) {
@@ -1603,11 +1557,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_preview();
             }
             WindowEvent::RedrawRequested => {
-                let result = renderer.render(&mut self.state, &self.preview);
+                let result = renderer.render(&mut self.state, &self.images, &self.preview);
                 self.animating = renderer.animating();
-                for key in renderer.take_missing_images() {
-                    self.kitty.fit(key);
-                }
                 self.preview.uploaded(renderer.take_uploaded());
                 let wanted = renderer.take_wanted();
                 if !wanted.is_empty() {
@@ -1672,14 +1623,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::NvimExited(Err(err)) => self.fail(event_loop, anyhow::anyhow!(err)),
             UserEvent::NvimReattached => {
                 log::info!("attached to the new server");
-                for img in self.state.ui_images.values() {
-                    self.kitty.forget(img.key);
-                }
                 self.state = EditorState::default();
+                self.images.reset();
                 self.preview.reset();
                 self.cell_sent = None;
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.forget_images(None);
                     renderer.reset_animations();
                     renderer.set_panel(0.0);
                 }
@@ -1687,10 +1635,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_grid_size();
             }
             UserEvent::Nvim(event) => self.on_nvim(event),
-            UserEvent::KittyFitted(key, image) => {
-                if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
-                    renderer.add_image(key, image);
-                    window.request_redraw();
+            UserEvent::ImageFitted(key, image) => {
+                if self.images.fitted(key, image) {
+                    self.request_redraw();
                 }
             }
             UserEvent::Wallpaper(Ok(image)) => {
