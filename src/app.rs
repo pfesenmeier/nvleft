@@ -8,7 +8,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 use cosmic_text::FontSystem;
 use tokio::sync::mpsc::UnboundedSender;
@@ -105,6 +105,7 @@ pub struct App {
     preview: Preview,
     kitty: Kitty,
     cell_sent: Option<(f32, f32)>,
+    theme: Option<Theme>,
 }
 
 const DROP: &str = r#"
@@ -207,6 +208,7 @@ impl App {
             preview,
             kitty,
             cell_sent: None,
+            theme: None,
         }
     }
 
@@ -225,6 +227,7 @@ impl App {
         self.load_wallpaper();
         let mut attrs = Window::default_attributes()
             .with_title("nvright")
+            .with_theme(Some(theme_for(self.config.background)))
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
             .with_visible(false)
             .with_active(!self.config.hidden);
@@ -721,6 +724,16 @@ impl App {
                 } else {
                     &title
                 });
+            }
+            // Title bar follows the colorscheme: dark when the background is dark.
+            // u32::MAX means Neovim has not sent a background yet.
+            let bg = self.state.hl.defaults().bg;
+            if bg != u32::MAX {
+                let theme = theme_for([(bg >> 16) as u8, (bg >> 8) as u8, bg as u8]);
+                if self.theme != Some(theme) {
+                    self.theme = Some(theme);
+                    window.set_theme(Some(theme));
+                }
             }
             window.request_redraw();
         }
@@ -1508,4 +1521,10 @@ fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAtt
 #[cfg(not(windows))]
 fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     attrs
+}
+
+/// Dark title bar for a dark background, light for a light one.
+fn theme_for([r, g, b]: [u8; 3]) -> Theme {
+    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    if luma < 128.0 { Theme::Dark } else { Theme::Light }
 }
