@@ -9,7 +9,7 @@
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 
 use crate::editor::{EditorState, Layer, MAIN_GRID};
-use crate::geometry::Geometry;
+use crate::geometry::{CellSize, Geometry, GridSize};
 use crate::input::Mods;
 use crate::links::Link;
 use crate::preview::layout::Document;
@@ -264,7 +264,10 @@ impl Pointer {
             out.push(Intent::PreviewScroll { dy });
             return out;
         }
-        let (cell_w, cell_h) = layout.geometry.cell;
+        let CellSize {
+            width: cell_w,
+            height: cell_h,
+        } = layout.geometry.cell;
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 (x as f64 * self.wheel_lines.0, y as f64 * self.wheel_lines.1)
@@ -305,8 +308,11 @@ impl Pointer {
     }
 
     fn cell(&self, layout: &Layout) -> Option<(u64, u64)> {
-        let (cell_w, cell_h) = layout.geometry.cell;
-        let (cols, rows) = layout.geometry.grid_size();
+        let CellSize {
+            width: cell_w,
+            height: cell_h,
+        } = layout.geometry.cell;
+        let GridSize { cols, rows } = layout.geometry.grid_size();
         let col = (self.pos.0 / cell_w as f64).max(0.0) as u64;
         let row = (self.pos.1 / cell_h as f64).max(0.0) as u64;
         Some((
@@ -357,13 +363,13 @@ impl Pointer {
         layout
             .geometry
             .panel_rect()
-            .is_some_and(|[x, ..]| self.pos.0 >= x as f64)
+            .is_some_and(|r| self.pos.0 >= r.x as f64)
     }
 
     fn preview_point(&self, layout: &Layout) -> Option<(f32, f32)> {
-        let [px, py, pw, ph] = layout.geometry.panel_rect()?;
-        let (x, y) = (self.pos.0 as f32 - px, self.pos.1 as f32 - py);
-        if x < 0.0 || y < 0.0 || x >= pw || y >= ph {
+        let panel = layout.geometry.panel_rect()?;
+        let (x, y) = (self.pos.0 as f32 - panel.x, self.pos.1 as f32 - panel.y);
+        if x < 0.0 || y < 0.0 || x >= panel.w || y >= panel.h {
             return None;
         }
         Some((x, y + layout.panel.scroll))
@@ -371,7 +377,10 @@ impl Pointer {
 
     // The right edge, top and height of a window grid, in pixels.
     fn window_rect(layout: &Layout, id: u64) -> Option<(f64, f64, f64)> {
-        let (cw, ch) = layout.geometry.cell;
+        let CellSize {
+            width: cw,
+            height: ch,
+        } = layout.geometry.cell;
         let p = layout.state.placements.get(&id)?;
         let g = layout.state.grids.get(&id)?;
         Some((
@@ -532,7 +541,10 @@ mod tests {
     fn grid(cols: u32, rows: u32) -> Geometry {
         Geometry {
             surface: (cols * CELL.0 as u32, rows * CELL.1 as u32),
-            cell: CELL,
+            cell: CellSize {
+                width: CELL.0,
+                height: CELL.1,
+            },
             panel: 0.0,
         }
     }
@@ -738,7 +750,13 @@ mod tests {
             },
             ..layout(&s, false)
         };
-        assert_eq!(l.geometry.panel_rect(), Some([300.0, 0.0, 100.0, 200.0]));
+        let panel = crate::geometry::Rect {
+            x: 300.0,
+            y: 0.0,
+            w: 100.0,
+            h: 200.0,
+        };
+        assert_eq!(l.geometry.panel_rect(), Some(panel));
         let mut p = Pointer::default();
         // Moves over the panel don't reach nvim.
         assert_eq!(mice(&p.moved((350.0, 20.0), no_mods(), &l)), []);

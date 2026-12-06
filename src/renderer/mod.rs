@@ -19,6 +19,7 @@ use winit::window::Window;
 
 use crate::config::Config;
 use crate::editor::{CellText, EditorState, GridChange, Layer, MAIN_GRID, Overlays, Row};
+use crate::geometry::{CellSize, Rect};
 use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
@@ -177,7 +178,7 @@ struct Drawn {
     // Input method text over the cursor.
     preedit_range: std::ops::Range<u32>,
     // The cursor's cell: x, y, width, height.
-    cursor_cell: Option<[f32; 4]>,
+    cursor_cell: Option<Rect>,
 }
 
 impl Drawn {
@@ -319,8 +320,11 @@ impl Renderer {
         self.animating
     }
 
-    pub fn cell_size(&self) -> (f32, f32) {
-        (self.fonts.metrics.width, self.fonts.metrics.height)
+    pub fn cell_size(&self) -> CellSize {
+        CellSize {
+            width: self.fonts.metrics.width,
+            height: self.fonts.metrics.height,
+        }
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -674,7 +678,7 @@ impl Renderer {
     }
 
     // Where the cursor was drawn last frame, in window pixels: x, y, width, height.
-    pub fn cursor_cell(&self) -> Option<[f32; 4]> {
+    pub fn cursor_cell(&self) -> Option<Rect> {
         self.drawn.cursor_cell
     }
 
@@ -689,7 +693,7 @@ impl Renderer {
         let Some(preedit) = &overlays.preedit else {
             return false;
         };
-        let Some([x, y, _, _]) = self.drawn.cursor_cell else {
+        let Some(Rect { x, y, .. }) = self.drawn.cursor_cell else {
             return false;
         };
         let (width, caret_col) = (preedit.cells.len(), preedit.caret_col);
@@ -1300,7 +1304,12 @@ impl Renderer {
         let x = ox + cursor.col as f32 * m.width;
         let y = oy + cursor.row as f32 * m.height;
         let w = m.width * if wide { 2.0 } else { 1.0 };
-        self.drawn.cursor_cell = Some([x, y + dy, w, m.height]);
+        self.drawn.cursor_cell = Some(Rect {
+            x,
+            y: y + dy,
+            w,
+            h: m.height,
+        });
         let fraction = mode.cell_percentage as f32 / 100.0;
         let rect = match mode.cursor_shape {
             CursorShape::Block => [x, y, w, m.height],
@@ -1386,7 +1395,12 @@ impl Renderer {
             p.quads.clear();
             return Ok(());
         };
-        let [px, py, pw, ph] = rect;
+        let Rect {
+            x: px,
+            y: py,
+            w: pw,
+            h: ph,
+        } = rect;
         let scroll = scroll.round();
 
         let key = (
@@ -1454,7 +1468,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn assemble_preview(&mut self, panel: Option<[f32; 4]>) {
+    fn assemble_preview(&mut self, panel: Option<Rect>) {
         let p = &mut self.preview;
         p.panel = None;
         if p.key.is_none() {
@@ -1467,7 +1481,7 @@ impl Renderer {
         let end = self.drawn.instances.len() as u32;
         p.rect_range = start..mid;
         p.glyph_range = mid..end;
-        p.panel = panel.map(|[x, y, w, h]| scissor(x, y, w, h));
+        p.panel = panel.map(|r| scissor(r.x, r.y, r.w, r.h));
     }
 
     // Uploads the preview's visible pictures and the wallpaper, and returns

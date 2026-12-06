@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::clipboard::Clip;
 use crate::config::Config;
 use crate::editor::{EditorState, GridChange, MAIN_GRID, Overlays, Preedit};
-use crate::geometry::Geometry;
+use crate::geometry::{CellSize, Geometry, GridSize, Rect};
 use crate::images::{Done, ImageStore};
 use crate::input::{self, Mods};
 use crate::latency::Latency;
@@ -107,7 +107,7 @@ struct Shown {
     // Whether the input method may compose.
     ime: Synced<bool>,
     // Where the input method's candidate window goes.
-    ime_area: Synced<[f32; 4]>,
+    ime_area: Synced<Rect>,
     // Whether the mouse pointer is visible.
     pointer: Synced<bool>,
 }
@@ -122,8 +122,8 @@ struct Session {
     unrendered: Vec<GridChange>,
     pointer: Pointer,
     // The grid size and cell size nvim has been told.
-    grid: Synced<(u64, u64)>,
-    cell: Synced<(f32, f32)>,
+    grid: Synced<GridSize>,
+    cell: Synced<CellSize>,
     // The error count on the badge, to draw attention when it rises.
     errors: u64,
 }
@@ -298,12 +298,10 @@ impl App {
             return;
         };
         let size = window.inner_size();
-        let grid = self
-            .session
-            .state
-            .grids
-            .get(&MAIN_GRID)
-            .map(|g| (g.width() as u64, g.height() as u64));
+        let grid = self.session.state.grids.get(&MAIN_GRID).map(|g| GridSize {
+            cols: g.width() as u64,
+            rows: g.height() as u64,
+        });
         let frame = reveal::Frame {
             presented,
             sized: renderer.surface_size() == (size.width, size.height),
@@ -491,13 +489,13 @@ impl App {
             return;
         };
         self.pane.set_geometry(&geometry);
-        if let Some((cols, rows)) = self.session.grid.update(geometry.grid_size()) {
+        if let Some(GridSize { cols, rows }) = self.session.grid.update(geometry.grid_size()) {
             self.send(NvimCommand::Resize { cols, rows });
         }
-        if let Some((w, h)) = self.session.cell.update(geometry.cell) {
+        if let Some(cell) = self.session.cell.update(geometry.cell) {
             self.send(NvimCommand::Lua(
                 "vim.g.nvright_cell = { ... }".into(),
-                vec![w.into(), h.into()],
+                vec![cell.width.into(), cell.height.into()],
             ));
         }
         self.update_preview();
@@ -719,7 +717,7 @@ impl App {
         let Some(cell) = renderer.cursor_cell() else {
             return;
         };
-        if let Some([x, y, w, h]) = self.shown.ime_area.update(cell) {
+        if let Some(Rect { x, y, w, h }) = self.shown.ime_area.update(cell) {
             window.set_ime_cursor_area(
                 PhysicalPosition::new(x as f64, y as f64),
                 PhysicalSize::new(w as f64, h as f64),
