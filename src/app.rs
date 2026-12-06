@@ -23,13 +23,16 @@ use crate::latency::Latency;
 use crate::links::Link;
 use crate::nvim::redraw::RedrawEvent;
 use crate::nvim::{NvimCommand, NvimEvent};
+use crate::pacing::Pacing;
 use crate::platform;
 use crate::pointer::{self, Intent, Pointer};
 use crate::preview::PreviewMsg;
 use crate::preview::pane::{self, Look, Pane};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
+use crate::reveal::{self, Reveal};
 use crate::settings::{Effect, SettingsRequest};
+use crate::synced::Synced;
 use crate::vsync::VSync;
 use crate::window_state::WindowState;
 
@@ -64,40 +67,65 @@ pub struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     error: Option<anyhow::Error>,
+    fonts: Option<JoinHandle<FontSystem>>,
+    nvim: UnboundedSender<NvimCommand>,
+    proxy: EventLoopProxy<UserEvent>,
+    vsync: Option<VSync>,
+    latency: Option<Latency>,
+    recent: Option<crate::jumplist::Recent>,
+    os: Os,
+    reveal: Reveal,
+    shown: Shown,
+    // The window's place when it was last neither maximized nor fullscreen,
+    // saved on exit.
+    place: Option<WindowState>,
+    zoom: f32,
+    pane: Pane,
+    images: ImageStore,
+    session: Session,
+    pacing: Pacing,
+    flushes: u64,
+    // The row revision the debug log last dumped changed rows up to.
+    dumped_rev: u64,
+}
+
+// Facts about the window and the desktop, as winit last reported them.
+struct Os {
+    mods: Mods,
+    focused: bool,
+    appearance: Option<winit::window::Theme>,
+    // The size that covers every monitor, for the wallpaper.
+    cover: (u32, u32),
+}
+
+// What the window has been told, so that it is told again only on a change.
+// It outlives a session: the window keeps what it was told.
+#[derive(Default)]
+struct Shown {
+    // The title bar's colour, or None for the system's.
+    titlebar: Synced<Option<u32>>,
+    // Whether the input method may compose.
+    ime: Synced<bool>,
+    // Where the input method's candidate window goes.
+    ime_area: Synced<[f32; 4]>,
+    // Whether the mouse pointer is visible.
+    pointer: Synced<bool>,
+}
+
+// What belongs to the nvim server the window is attached to. Replaced whole
+// when the window moves to another one (:restart, :connect).
+#[derive(Default)]
+struct Session {
     state: EditorState,
     overlays: Overlays,
     // Grid changes flushed since the last frame was drawn.
     unrendered: Vec<GridChange>,
-    flushes: u64,
-    // The row revision the debug log last dumped changed rows up to.
-    dumped_rev: u64,
-    fonts: Option<JoinHandle<FontSystem>>,
-    nvim: UnboundedSender<NvimCommand>,
-    requested_grid: Option<(u64, u64)>,
-    mods: Mods,
-    ime_allowed: bool,
-    appearance: Option<winit::window::Theme>,
-    focused: bool,
-    errors: u64,
-    titlebar: Option<Option<u32>>,
-    ime_area: Option<[f32; 4]>,
     pointer: Pointer,
-    recent: Option<crate::jumplist::Recent>,
-    jump_proxy: EventLoopProxy<UserEvent>,
-    cover: (u32, u32),
-    pointer_visible: bool,
-    latency: Option<Latency>,
-    animating: bool,
-    vsync: Option<VSync>,
-    refresh: Duration,
-    key_sent: Option<Instant>,
-    zoom: f32,
-    geometry: Option<WindowState>,
-    hidden_since: Option<Instant>,
-    cloaked: bool,
-    pane: Pane,
-    images: ImageStore,
-    cell_sent: Option<(f32, f32)>,
+    // The grid size and cell size nvim has been told.
+    grid: Synced<(u64, u64)>,
+    cell: Synced<(f32, f32)>,
+    // The error count on the badge, to draw attention when it rises.
+    errors: u64,
 }
 
 const DROP: &str = r#"
@@ -139,8 +167,6 @@ end
 vim.api.nvim_put({ '![](' .. link .. ')' }, 'c', vim.fn.mode() ~= 'i', true)
 "#;
 
-const MAX_HIDDEN: Duration = Duration::from_millis(1500);
-
 impl App {
     pub fn new(
         config: Config,
@@ -160,8 +186,7 @@ impl App {
         let images = ImageStore::spawn(move |done| {
             let _ = images_proxy.send_event(UserEvent::Images(done));
         });
-        let jump_proxy = proxy.clone();
-        let vsync = VSync::new(proxy)
+        let vsync = VSync::new(proxy.clone())
             .inspect_err(|err| log::warn!("vsync thread not started: {err}"))
             .ok();
         Self {
@@ -169,38 +194,31 @@ impl App {
             window: None,
             renderer: None,
             error: None,
-            state: EditorState::default(),
-            overlays: Overlays::default(),
-            unrendered: Vec::new(),
-            flushes: 0,
-            dumped_rev: 0,
             fonts: Some(fonts),
             nvim,
-            requested_grid: None,
-            mods: Mods::default(),
-            ime_allowed: false,
-            appearance: crate::appearance::system(),
-            focused: true,
-            errors: 0,
-            titlebar: None,
-            ime_area: None,
-            pointer: Pointer::default(),
-            recent: None,
-            jump_proxy,
-            cover: (0, 0),
-            pointer_visible: true,
-            latency,
-            animating: false,
+            proxy,
             vsync,
-            refresh: Duration::from_micros(16_667),
-            key_sent: None,
+            latency,
+            recent: None,
+            os: Os {
+                mods: Mods::default(),
+                focused: true,
+                appearance: crate::appearance::system(),
+                cover: (0, 0),
+            },
+            reveal: Reveal::Hidden {
+                since: Instant::now(),
+                cloaked: false,
+            },
+            shown: Shown::default(),
+            place: None,
             zoom: 1.0,
-            geometry: None,
-            hidden_since: Some(Instant::now()),
-            cloaked: false,
             pane,
             images,
-            cell_sent: None,
+            session: Session::default(),
+            pacing: Pacing::default(),
+            flushes: 0,
+            dumped_rev: 0,
         }
     }
 
@@ -212,7 +230,7 @@ impl App {
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        self.cover = event_loop
+        self.os.cover = event_loop
             .available_monitors()
             .map(|m| m.size())
             .fold((0, 0), |(w, h), s| (w.max(s.width), h.max(s.height)));
@@ -234,7 +252,7 @@ impl App {
             if visible {
                 attrs = attrs.with_position(PhysicalPosition::new(saved.x, saved.y));
             }
-            self.geometry = Some(saved);
+            self.place = Some(saved);
         }
         let attrs = platform::window_attributes(attrs, &self.config);
         let window = Arc::new(event_loop.create_window(attrs)?);
@@ -246,8 +264,9 @@ impl App {
                 log::warn!("blur needs opacity < 1, nothing to see through");
             }
         }
-        self.cloaked = platform::set_cloaked(&window, true);
-        if self.cloaked {
+        let cloaked = platform::set_cloaked(&window, true);
+        self.reveal.set_cloaked(cloaked);
+        if cloaked {
             if maximized {
                 window.set_maximized(true);
             }
@@ -262,56 +281,57 @@ impl App {
             window.set_visible(true);
         }
         window.request_redraw();
-        self.refresh = refresh_interval(&window);
+        self.pacing.refresh = refresh_interval(&window);
         if let Some(vsync) = &self.vsync {
-            vsync.set_interval(self.refresh);
+            vsync.set_interval(self.pacing.refresh);
         }
         self.window = Some(window);
         self.renderer = Some(renderer);
-        self.sync_grid_size();
+        self.reconcile();
         Ok(())
     }
 
     fn show_when_ready(&mut self, presented: bool) {
-        let (Some(since), Some(window), Some(renderer)) =
-            (self.hidden_since, &self.window, &self.renderer)
+        let (Reveal::Hidden { cloaked, .. }, Some(window), Some(renderer)) =
+            (self.reveal, &self.window, &self.renderer)
         else {
             return;
         };
         let size = window.inner_size();
-        let sized = renderer.surface_size() == (size.width, size.height);
         let grid = self
+            .session
             .state
             .grids
             .get(&MAIN_GRID)
             .map(|g| (g.width() as u64, g.height() as u64));
-        let settled = grid.is_some() && grid == self.requested_grid;
-        let waited = since.elapsed();
-        if !(presented && sized && settled) && waited < MAX_HIDDEN {
+        let frame = reveal::Frame {
+            presented,
+            sized: renderer.surface_size() == (size.width, size.height),
+            settled: grid.is_some() && grid.as_ref() == self.session.grid.get(),
+        };
+        let Some(waited) = self.reveal.after_frame(frame, Instant::now()) else {
             return;
-        }
-        if !self.config.hidden && !(self.cloaked && platform::set_cloaked(window, false)) {
+        };
+        if !self.config.hidden && !(cloaked && platform::set_cloaked(window, false)) {
             window.set_visible(true);
         }
-        if presented && sized && settled {
-            log::info!("window shown after {waited:?} (cloaked: {})", self.cloaked);
+        if frame.ready() {
+            log::info!("window shown after {waited:?} (cloaked: {cloaked})");
         } else {
             log::warn!(
-                "window shown after {waited:?} without a final frame \
-                 (presented {presented}, sized {sized}, grid {grid:?} / {:?})",
-                self.requested_grid
+                "window shown after {waited:?} without a final frame ({frame:?}, grid {grid:?} / {:?})",
+                self.session.grid.get()
             );
         }
         window.request_redraw();
-        self.hidden_since = None;
     }
 
     fn load_wallpaper(&self) {
         let Some(path) = self.config.background_image.clone() else {
             return;
         };
-        let proxy = self.jump_proxy.clone();
-        crate::wallpaper::spawn(path, self.cover, move |image| {
+        let proxy = self.proxy.clone();
+        crate::wallpaper::spawn(path, self.os.cover, move |image| {
             let image = image.map_err(|e| format!("{e:#}"));
             let _ = proxy.send_event(UserEvent::Wallpaper(image));
         });
@@ -415,8 +435,13 @@ impl App {
             renderer.apply_config(&self.config);
         }
         match effect {
-            Effect::Restart | Effect::Renderer => {}
-            Effect::Font => self.refresh_font(),
+            // Brought up to date below, with everything else derived.
+            Effect::Restart
+            | Effect::Renderer
+            | Effect::Font
+            | Effect::Preview
+            | Effect::Ime
+            | Effect::Titlebar => {}
             Effect::Wallpaper => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.clear_wallpaper();
@@ -434,9 +459,6 @@ impl App {
                 let effects = self.pane.set_width(self.config.preview_width);
                 self.on_pane(effects);
             }
-            Effect::Preview => self.refresh_preview(),
-            Effect::Ime => self.update_ime(),
-            Effect::Titlebar => self.update_titlebar(),
             Effect::Appearance => self.send_appearance(),
             Effect::OptionAsAlt => {
                 if let Some(window) = &self.window {
@@ -444,31 +466,51 @@ impl App {
                 }
             }
         }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        self.reconcile();
+        self.request_redraw();
     }
 
     fn font_request(&self) -> FontRequest {
-        font_request(&self.config, &self.state, self.zoom)
+        font_request(&self.config, &self.session.state, self.zoom)
     }
 
-    fn refresh_font(&mut self) {
+    // Brings what is derived from the config, Neovim's state, the window and
+    // the zoom up to date, in the order each depends on the last, and pushes
+    // what changed: the font (and with it the cell size), the split between
+    // the grid and the preview, the grid and cell sizes nvim is told, the
+    // preview's look, the title bar's colour and the input method.
+    //
+    // Cheap when nothing changed, so it runs after anything that might have.
+    fn reconcile(&mut self) {
         let request = self.font_request();
-        if let Some(renderer) = &mut self.renderer
-            && renderer.set_font(request)
-        {
-            self.sync_grid_size();
-            self.refresh_preview();
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let font_changed = renderer.set_font(request);
+        let Some(geometry) = self.geometry() else {
+            return;
+        };
+        self.pane.set_geometry(&geometry);
+        if let Some((cols, rows)) = self.session.grid.update(geometry.grid_size()) {
+            self.send(NvimCommand::Resize { cols, rows });
+        }
+        if let Some((w, h)) = self.session.cell.update(geometry.cell) {
+            self.send(NvimCommand::Lua(
+                "vim.g.nvright_cell = { ... }".into(),
+                vec![w.into(), h.into()],
+            ));
+        }
+        self.update_preview();
+        self.update_titlebar();
+        self.update_ime();
+        if font_changed {
+            self.request_redraw();
         }
     }
 
     // Tells the preview pane how its text looks now, and lets it lay the
     // document out again if that or anything else it depends on changed.
-    fn refresh_preview(&mut self) {
+    fn update_preview(&mut self) {
         let Some(renderer) = &self.renderer else {
             return;
         };
@@ -476,7 +518,7 @@ impl App {
             return;
         }
         let scale = renderer.scale() as f32;
-        let defaults = self.state.hl.defaults();
+        let defaults = self.session.state.hl.defaults();
         self.pane.set_look(Look {
             scale: scale * self.zoom,
             size: match self.config.preview_font_size {
@@ -496,7 +538,8 @@ impl App {
     fn on_pane(&mut self, effects: Vec<pane::Effect>) {
         for effect in effects {
             match effect {
-                pane::Effect::Resize => self.sync_grid_size(),
+                // Done below.
+                pane::Effect::Resize => {}
                 pane::Effect::Redraw => self.request_redraw(),
                 pane::Effect::GotoLine(line) => self.send(NvimCommand::Lua(
                     "_G.nvright_preview.goto_line(...)".into(),
@@ -509,7 +552,7 @@ impl App {
                 pane::Effect::OpenUrl(url) => crate::preview::open_url(&url),
             }
         }
-        self.refresh_preview();
+        self.reconcile();
     }
 
     fn on_nvim(&mut self, event: NvimEvent) {
@@ -529,17 +572,14 @@ impl App {
                 }
             }
             NvimEvent::MultiCursors(cells) => {
-                self.overlays.mcursors = cells;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.session.overlays.mcursors = cells;
+                self.request_redraw();
             }
             NvimEvent::Marks(event) => {
-                let open = self.state.viewports.values().map(|v| v.win);
-                self.overlays.marks.apply(event, open);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                let session = &mut self.session;
+                let open = session.state.viewports.values().map(|v| v.win);
+                session.overlays.marks.apply(event, open);
+                self.request_redraw();
             }
             NvimEvent::Recent(event) if !self.config.hidden => {
                 let (crate::jumplist::RecentEvent::File(e) | crate::jumplist::RecentEvent::Dir(e)) =
@@ -550,7 +590,7 @@ impl App {
                     .get_or_insert_with(crate::jumplist::Recent::load);
                 if recent.add(event) {
                     recent.save();
-                    let proxy = self.jump_proxy.clone();
+                    let proxy = self.proxy.clone();
                     recent.publish(move |removed| {
                         if !removed.is_empty() {
                             let _ = proxy.send_event(UserEvent::JumpListRemoved(removed));
@@ -563,7 +603,7 @@ impl App {
             NvimEvent::Spawn(distro) => log::info!("hidden, not opening a window in {distro}"),
             NvimEvent::WheelLines(ver, hor) => {
                 log::debug!("mousescroll: ver {ver}, hor {hor}");
-                self.pointer.set_wheel_lines(hor, ver);
+                self.session.pointer.set_wheel_lines(hor, ver);
             }
             NvimEvent::Badge(errors, percent) => self.on_badge(errors, percent),
             NvimEvent::Attention => self.attention(),
@@ -572,14 +612,14 @@ impl App {
 
     fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-        self.refresh_font();
+        self.reconcile();
     }
 
     fn shortcut(&mut self, key: &KeyEvent) -> bool {
         if key.state != ElementState::Pressed {
             return false;
         }
-        let m = self.mods;
+        let m = self.os.mods;
         let ctrl_only = m.primary_only();
         if ctrl_only && m.shift && key.physical_key == PhysicalKey::Code(KeyCode::KeyV) {
             self.paste_clipboard();
@@ -619,20 +659,18 @@ impl App {
 
     // Lets the input method compose where Neovim takes text, per the `ime` setting.
     fn update_ime(&mut self) {
+        let Some(window) = &self.window else { return };
         let wanted = match self.config.ime {
             crate::config::Ime::Always => true,
             crate::config::Ime::Never => false,
-            crate::config::Ime::Insert => self.state.mode.takes_text(),
+            crate::config::Ime::Insert => self.session.state.mode.takes_text(),
         };
-        if wanted == self.ime_allowed {
+        let Some(allowed) = self.shown.ime.update(wanted) else {
             return;
-        }
-        self.ime_allowed = wanted;
-        if let Some(window) = &self.window {
-            window.set_ime_allowed(wanted);
-            self.ime_area = None;
-        }
-        if !wanted && self.overlays.preedit.take().is_some() {
+        };
+        window.set_ime_allowed(allowed);
+        self.shown.ime_area.forget();
+        if !allowed && self.session.overlays.preedit.take().is_some() {
             self.request_redraw();
         }
     }
@@ -641,28 +679,29 @@ impl App {
         match ime {
             Ime::Preedit(text, caret) => {
                 let caret = caret.map(|(start, _)| start);
-                let preedit = Preedit::new(text, caret, &mut self.state.text);
-                if preedit != self.overlays.preedit {
-                    self.overlays.preedit = preedit;
+                let session = &mut self.session;
+                let preedit = Preedit::new(text, caret, &mut session.state.text);
+                if preedit != session.overlays.preedit {
+                    session.overlays.preedit = preedit;
                     self.request_redraw();
                 }
             }
             Ime::Commit(text) => {
-                self.overlays.preedit = None;
+                self.session.overlays.preedit = None;
                 if !text.is_empty() {
                     let keys = input::escape_text(&text);
                     if let Some(latency) = &mut self.latency {
                         latency.input("ime", &keys);
                     }
                     self.hide_pointer();
-                    self.key_sent = Some(Instant::now());
+                    self.pacing.key_sent = Some(Instant::now());
                     self.send(NvimCommand::Input(keys));
                 }
                 self.request_redraw();
             }
             Ime::Enabled => {}
             Ime::Disabled => {
-                if self.overlays.preedit.take().is_some() {
+                if self.session.overlays.preedit.take().is_some() {
                     self.request_redraw();
                 }
             }
@@ -671,7 +710,7 @@ impl App {
 
     // Puts the input method's candidate window under the cursor.
     fn place_ime(&mut self) {
-        if !self.ime_allowed {
+        if self.shown.ime.get() != Some(&true) {
             return;
         }
         let (Some(window), Some(renderer)) = (&self.window, &self.renderer) else {
@@ -680,21 +719,18 @@ impl App {
         let Some(cell) = renderer.cursor_cell() else {
             return;
         };
-        if self.ime_area == Some(cell) {
-            return;
+        if let Some([x, y, w, h]) = self.shown.ime_area.update(cell) {
+            window.set_ime_cursor_area(
+                PhysicalPosition::new(x as f64, y as f64),
+                PhysicalSize::new(w as f64, h as f64),
+            );
         }
-        self.ime_area = Some(cell);
-        let [x, y, w, h] = cell;
-        window.set_ime_cursor_area(
-            PhysicalPosition::new(x as f64, y as f64),
-            PhysicalSize::new(w as f64, h as f64),
-        );
     }
 
     // Bounces the Dock icon (flashes the taskbar button elsewhere) once, if
     // nvright isn't the focused app.
     fn attention(&self) {
-        if !self.focused
+        if !self.os.focused
             && !self.config.hidden
             && let Some(window) = &self.window
         {
@@ -706,30 +742,30 @@ impl App {
         if !self.config.hidden {
             platform::set_badge(errors, percent);
         }
-        if errors > self.errors {
+        if errors > self.session.errors {
             self.attention();
         }
-        self.errors = errors;
+        self.session.errors = errors;
     }
 
     // Paints the title bar in Neovim's background, where the OS lets us.
     fn update_titlebar(&mut self) {
         let Some(window) = &self.window else { return };
+        let state = &self.session.state;
         let wanted = platform::titlebar_color(platform::TitlebarInputs {
             enabled: self.config.titlebar,
             opacity: self.config.opacity,
-            drawn: !self.state.grids.is_empty(),
-            background: self.state.hl.defaults().bg,
-            dark_mode: self.appearance == Some(winit::window::Theme::Dark),
+            drawn: !state.grids.is_empty(),
+            background: state.hl.defaults().bg,
+            dark_mode: self.os.appearance == Some(winit::window::Theme::Dark),
         });
-        if self.titlebar != Some(wanted) {
-            self.titlebar = Some(wanted);
-            platform::set_titlebar(window, wanted);
+        if let Some(color) = self.shown.titlebar.update(wanted) {
+            platform::set_titlebar(window, color);
         }
     }
 
     fn send_appearance(&mut self) {
-        if let Some(theme) = self.appearance {
+        if let Some(theme) = self.os.appearance {
             let args = vec![
                 crate::appearance::name(theme).into(),
                 self.config.system_background.into(),
@@ -796,23 +832,10 @@ impl App {
             MenuAction::ZoomReset => self.set_zoom(1.0),
             MenuAction::Paste => self.paste_clipboard(),
             MenuAction::Keys(keys) => {
-                self.key_sent = Some(Instant::now());
+                self.pacing.key_sent = Some(Instant::now());
                 self.send(NvimCommand::Input(keys.to_string()));
             }
         }
-    }
-
-    fn animation_frame_due(&self) -> bool {
-        let now = Instant::now();
-        let key_pending = self
-            .key_sent
-            .is_some_and(|sent| now.saturating_duration_since(sent) < MAX_KEY_WAIT);
-        let just_presented = self
-            .renderer
-            .as_ref()
-            .and_then(Renderer::last_present)
-            .is_some_and(|t| now.saturating_duration_since(t) < self.refresh / 2);
-        !key_pending && !just_presented
     }
 
     fn paste_clipboard(&mut self) {
@@ -839,7 +862,7 @@ impl App {
         }
         if let Ok(pos) = window.outer_position() {
             let size = window.inner_size();
-            self.geometry = Some(WindowState {
+            self.place = Some(WindowState {
                 x: pos.x,
                 y: pos.y,
                 width: size.width,
@@ -859,20 +882,6 @@ impl App {
         })
     }
 
-    // Brings nvim's grid and the preview pane up to date with the geometry.
-    fn sync_grid_size(&mut self) {
-        let Some(geometry) = self.geometry() else {
-            return;
-        };
-        self.pane.set_geometry(&geometry);
-        let size = geometry.grid_size();
-        if self.requested_grid != Some(size) {
-            self.requested_grid = Some(size);
-            let (cols, rows) = size;
-            let _ = self.nvim.send(NvimCommand::Resize { cols, rows });
-        }
-    }
-
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: anyhow::Error) {
         log::error!("{err:#}");
         self.error = Some(err);
@@ -880,12 +889,9 @@ impl App {
     }
 
     fn on_redraw(&mut self, batch: Vec<RedrawEvent>) {
-        self.key_sent = None;
+        self.pacing.key_sent = None;
         self.log_batch(&batch);
-        let flushed = self.state.apply(&batch);
-        self.update_ime();
-        self.update_titlebar();
-        let Some(flushed) = flushed else {
+        let Some(flushed) = self.session.state.apply(&batch) else {
             return;
         };
         if flushed.bell {
@@ -894,10 +900,8 @@ impl App {
         if log::log_enabled!(log::Level::Debug) {
             self.dump_changed_rows();
         }
-        self.unrendered.extend(flushed.changes);
-        self.refresh_font();
-        self.sync_cell_size();
-        self.refresh_preview();
+        self.session.unrendered.extend(flushed.changes);
+        self.reconcile();
         if let Some(window) = &self.window {
             if let Some(title) = flushed.title {
                 window.set_title(if title.is_empty() { "nvright" } else { &title });
@@ -909,33 +913,19 @@ impl App {
     // Logs the rows that changed since the last time this ran.
     fn dump_changed_rows(&mut self) {
         let since = std::mem::replace(&mut self.dumped_rev, crate::editor::current_rev());
-        let mut ids: Vec<_> = self.state.grids.keys().copied().collect();
+        let state = &self.session.state;
+        let mut ids: Vec<_> = state.grids.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            let grid = &self.state.grids[&id];
+            let grid = &state.grids[&id];
             for (r, row) in grid.rows.iter().enumerate() {
                 if row.rev >= since {
-                    log::debug!("g{id} {r:3}│{}│", grid.row_text(r, &self.state.text));
+                    log::debug!("g{id} {r:3}│{}│", grid.row_text(r, &state.text));
                 }
             }
         }
-        let c = self.state.cursor;
+        let c = state.cursor;
         log::debug!("cursor: g{} r{} c{}", c.grid, c.row, c.col);
-    }
-
-    fn sync_cell_size(&mut self) {
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
-        let cell = renderer.cell_size();
-        if self.cell_sent == Some(cell) {
-            return;
-        }
-        self.cell_sent = Some(cell);
-        self.send(NvimCommand::Lua(
-            "vim.g.nvright_cell = { ... }".into(),
-            vec![cell.0.into(), cell.1.into()],
-        ));
     }
 
     fn send(&self, cmd: NvimCommand) {
@@ -947,8 +937,9 @@ impl App {
         let (Some(geometry), Some(renderer)) = (self.geometry(), &self.renderer) else {
             return;
         };
+        let session = &mut self.session;
         let layout = pointer::Layout {
-            state: &self.state,
+            state: &session.state,
             geometry,
             multigrid: self.config.multigrid,
             panel: pointer::Panel {
@@ -957,7 +948,7 @@ impl App {
                 doc: self.pane.doc(),
             },
         };
-        for intent in event(&mut self.pointer, &layout) {
+        for intent in event(&mut session.pointer, &layout) {
             self.carry_out(intent);
         }
     }
@@ -993,12 +984,7 @@ impl App {
                 self.on_pane(effects);
             }
             Intent::Zoom(steps) => self.set_zoom(self.zoom * ZOOM_STEP.powi(steps)),
-            Intent::BarHover(hover) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_bar_hover(hover);
-                }
-                self.request_redraw();
-            }
+            Intent::BarHighlight => self.request_redraw(),
             Intent::LinkCursor(on_link) => {
                 if let Some(window) = &self.window {
                     window.set_cursor(if on_link {
@@ -1021,7 +1007,7 @@ impl App {
             Link::Url(url) if self.config.hidden => log::info!("hidden, not opening {url}"),
             Link::Url(url) => crate::links::open_url(&url),
             Link::File { path, line, col } => {
-                let win = self.state.viewports.get(&grid).map_or(0, |v| v.win);
+                let win = self.session.state.viewports.get(&grid).map_or(0, |v| v.win);
                 let num = |n: Option<u32>| n.map_or(rmpv::Value::Nil, rmpv::Value::from);
                 self.send(NvimCommand::Lua(
                     crate::links::OPEN.into(),
@@ -1032,20 +1018,18 @@ impl App {
     }
 
     fn hide_pointer(&mut self) {
-        if self.pointer_visible
-            && let Some(window) = &self.window
-        {
-            window.set_cursor_visible(false);
-            self.pointer_visible = false;
-        }
+        self.set_pointer_visible(false);
     }
 
     fn show_pointer(&mut self) {
-        if !self.pointer_visible
-            && let Some(window) = &self.window
+        self.set_pointer_visible(true);
+    }
+
+    fn set_pointer_visible(&mut self, visible: bool) {
+        if let Some(window) = &self.window
+            && self.shown.pointer.update(visible).is_some()
         {
-            window.set_cursor_visible(true);
-            self.pointer_visible = true;
+            window.set_cursor_visible(visible);
         }
     }
 
@@ -1091,8 +1075,8 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::ModifiersChanged(m) => {
-                self.mods = Mods::new(m, self.config.option_as_alt);
-                let mods = self.mods;
+                self.os.mods = Mods::new(m, self.config.option_as_alt);
+                let mods = self.os.mods;
                 self.route(|p, layout| p.modifiers(mods, layout));
                 return;
             }
@@ -1102,7 +1086,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 let keys = (key.state == ElementState::Pressed)
-                    .then(|| input::translate(&key.logical_key, key.text.as_deref(), self.mods))
+                    .then(|| input::translate(&key.logical_key, key.text.as_deref(), self.os.mods))
                     .flatten();
                 log::debug!(
                     target: "nvright::keys",
@@ -1112,7 +1096,7 @@ impl ApplicationHandler<UserEvent> for App {
                     key.logical_key,
                     key.physical_key,
                     key.text,
-                    self.mods,
+                    self.os.mods,
                     keys,
                 );
                 if *is_synthetic {
@@ -1120,7 +1104,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 // Keys the input method is composing with are its own.
-                if self.overlays.preedit.is_some() {
+                if self.session.overlays.preedit.is_some() {
                     return;
                 }
                 if self.shortcut(key) {
@@ -1131,31 +1115,31 @@ impl ApplicationHandler<UserEvent> for App {
                         latency.input("key", &keys);
                     }
                     self.hide_pointer();
-                    self.key_sent = Some(Instant::now());
+                    self.pacing.key_sent = Some(Instant::now());
                     self.send(NvimCommand::Input(keys));
                 }
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let (pos, mods) = ((position.x, position.y), self.mods);
+                let (pos, mods) = ((position.x, position.y), self.os.mods);
                 self.show_pointer();
-                self.pointer.set_position(pos);
+                self.session.pointer.set_position(pos);
                 self.route(|p, layout| p.moved(pos, mods, layout));
                 return;
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let (state, button, mods) = (*state, *button, self.mods);
+                let (state, button, mods) = (*state, *button, self.os.mods);
                 self.show_pointer();
                 self.route(|p, layout| p.button(state, button, mods, layout));
                 return;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (delta, mods) = (*delta, self.mods);
+                let (delta, mods) = (*delta, self.os.mods);
                 self.route(|p, layout| p.wheel(delta, mods, layout));
                 return;
             }
             WindowEvent::Focused(gained) => {
-                self.focused = *gained;
+                self.os.focused = *gained;
                 self.send(NvimCommand::Focus(*gained));
                 if *gained && let Some(window) = &self.window {
                     window.request_redraw();
@@ -1171,10 +1155,10 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::ThemeChanged(theme) => {
-                if self.appearance != Some(*theme) {
-                    self.appearance = Some(*theme);
+                if self.os.appearance != Some(*theme) {
+                    self.os.appearance = Some(*theme);
                     self.send_appearance();
-                    self.update_titlebar();
+                    self.reconcile();
                 }
                 return;
             }
@@ -1187,7 +1171,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::DroppedFile(path) => {
-                let split = platform::ctrl_down(self.mods.primary());
+                let split = platform::ctrl_down(self.os.mods.primary());
                 self.open_path(path, split);
             }
             WindowEvent::CloseRequested => {
@@ -1204,40 +1188,38 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => {
                 // eprintln!("resized {}x{}", size.width, size.height);
                 renderer.resize(size.width, size.height);
-                self.sync_grid_size();
-                self.refresh_preview();
+                self.reconcile();
                 self.track_geometry();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
             WindowEvent::Moved(_) => {
                 if let Some(window) = &self.window {
-                    self.refresh = refresh_interval(window);
+                    self.pacing.refresh = refresh_interval(window);
                     if let Some(vsync) = &self.vsync {
-                        vsync.set_interval(self.refresh);
+                        vsync.set_interval(self.pacing.refresh);
                     }
                 }
                 self.track_geometry();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 renderer.set_scale(scale_factor);
-                self.sync_grid_size();
-                self.refresh_preview();
+                self.reconcile();
             }
             WindowEvent::RedrawRequested => {
                 let duration = Duration::from_millis(self.config.scroll_animation_ms);
                 let scrolling = self.pane.tick(Instant::now(), duration);
+                let session = &mut self.session;
                 let result = renderer.render(crate::renderer::Scene {
-                    editor: &self.state,
-                    overlays: &self.overlays,
-                    changes: std::mem::take(&mut self.unrendered),
+                    editor: &session.state,
+                    overlays: &session.overlays,
+                    changes: std::mem::take(&mut session.unrendered),
                     images: &self.images,
                     pane: self.pane.paint(),
+                    bar_highlight: session.pointer.bar_highlight(),
                 });
-                self.animating = renderer.animating() || scrolling;
+                self.pacing.animating = renderer.animating() || scrolling;
                 self.images.end_frame();
-                let busy = self.animating || self.hidden_since.is_some();
+                let busy = self.pacing.animating || self.reveal.is_hidden();
                 match &self.vsync {
                     Some(vsync) => vsync.set_active(busy),
                     None if busy => {
@@ -1269,7 +1251,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.config.hidden {
             return;
         }
-        if let Some(geometry) = platform::saved_geometry(window, self.geometry) {
+        if let Some(geometry) = platform::saved_geometry(window, self.place) {
             geometry.save();
         }
     }
@@ -1289,15 +1271,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::NvimExited(Err(err)) => self.fail(event_loop, anyhow::anyhow!(err)),
             UserEvent::NvimReattached => {
                 log::info!("attached to the new server");
-                self.state = EditorState::default();
-                self.overlays = Overlays::default();
-                self.unrendered.clear();
+                self.session = Session::default();
                 self.images.reset();
-                self.cell_sent = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.reset_animations();
                 }
-                self.requested_grid = None;
                 let effects = self.pane.reset(&mut self.images);
                 self.on_pane(effects);
             }
@@ -1307,7 +1285,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.images.done(done) {
                     if loaded {
                         self.pane.image_sized();
-                        self.refresh_preview();
+                        self.reconcile();
                     }
                     self.request_redraw();
                 }
@@ -1343,18 +1321,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Menu(action) => self.on_menu(action),
             UserEvent::Quit => self.quit(event_loop),
             UserEvent::VSync => {
-                if self.animating
-                    && self.animation_frame_due()
-                    && let Some(window) = &self.window
-                {
-                    window.request_redraw();
+                let last_present = self.renderer.as_ref().and_then(Renderer::last_present);
+                if self.pacing.frame_due(Instant::now(), last_present) {
+                    self.request_redraw();
                 }
             }
         }
     }
 }
-
-const MAX_KEY_WAIT: Duration = Duration::from_millis(50);
 
 const NVIM_DEFAULT_GUIFONT: &str = "Source Code Pro,DejaVu Sans Mono,Courier New,monospace";
 

@@ -45,6 +45,8 @@ pub struct Scene<'a> {
     pub changes: Vec<GridChange>,
     pub images: &'a ImageStore,
     pub pane: Option<Paint<'a>>,
+    // The scrollbar to highlight, by grid, and whether it is being dragged.
+    pub bar_highlight: Option<(GridId, bool)>,
 }
 
 #[derive(Default)]
@@ -77,7 +79,6 @@ pub struct Renderer {
     opacity: f32,
     snapshot: Option<std::path::PathBuf>,
     bars: HashMap<GridId, crate::scrollbar::Bar>,
-    bar_hover: Option<(GridId, bool)>,
     record: Option<crate::snapshot::Recorder>,
     cursor: CursorAnimation,
     cursor_duration: Duration,
@@ -209,7 +210,6 @@ impl Renderer {
             opacity: config.opacity,
             snapshot: None,
             bars: HashMap::new(),
-            bar_hover: None,
             record: crate::snapshot::Recorder::from_env(),
             cursor: CursorAnimation::new(),
             cursor_duration: Duration::from_millis(config.cursor_animation_ms),
@@ -407,6 +407,7 @@ impl Renderer {
             changes,
             images,
             pane,
+            bar_highlight,
         } = scene;
         let start = Instant::now();
         // Without a frame the changes are dropped: there is nothing on the
@@ -464,7 +465,7 @@ impl Renderer {
         let slide = self.text_slide;
         self.slides
             .retain(|s| acquired.saturating_duration_since(s.since) < slide);
-        let cursor_moving = self.assemble(&order, state, overlays, acquired);
+        let cursor_moving = self.assemble(&order, state, overlays, bar_highlight, acquired);
         let ui_start = self.instances.len() as u32;
         self.instances.extend_from_slice(&self.ui_images);
         self.instances.extend_from_slice(&self.mcursors);
@@ -811,10 +812,6 @@ impl Renderer {
         }
     }
 
-    pub fn set_bar_hover(&mut self, hover: Option<(GridId, bool)>) {
-        self.bar_hover = hover;
-    }
-
     pub fn request_snapshot(&mut self, path: std::path::PathBuf) {
         self.snapshot = Some(path);
     }
@@ -916,6 +913,7 @@ impl Renderer {
         order: &[Placed],
         state: &EditorState,
         overlays: &Overlays,
+        bar_highlight: Option<(GridId, bool)>,
         now: Instant,
     ) -> bool {
         let m = self.fonts.metrics;
@@ -1194,7 +1192,7 @@ impl Renderer {
                 .is_some_and(|p| p.layer == Layer::Window && !p.hidden)
             {
                 let bar = BarCtx {
-                    hover: self.bar_hover,
+                    hover: bar_highlight,
                     width: crate::geometry::bar_width(m.width),
                     min: 2.0 * m.height,
                 };

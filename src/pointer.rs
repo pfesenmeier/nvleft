@@ -61,8 +61,8 @@ pub enum Intent {
     },
     // Zoom in (positive) or out by whole steps.
     Zoom(i32),
-    // The scrollbar to highlight, and whether it is being dragged.
-    BarHover(Option<(u64, bool)>),
+    // The scrollbar highlight changed: see `Pointer::bar_highlight`.
+    BarHighlight,
     // Show the hand cursor (over a link) or the default one.
     LinkCursor(bool),
     // Input to time for the latency report: kind and detail.
@@ -119,6 +119,11 @@ fn button_name(button: MouseButton) -> Option<&'static str> {
 }
 
 impl Pointer {
+    // The scrollbar to highlight, by grid, and whether it is being dragged.
+    pub fn bar_highlight(&self) -> Option<(u64, bool)> {
+        self.bar_hover.map(|g| (g, self.bar_drag.is_some()))
+    }
+
     pub fn set_wheel_lines(&mut self, cols: f64, lines: f64) {
         self.wheel_lines = (cols, lines);
     }
@@ -204,7 +209,7 @@ impl Pointer {
                     self.bar_drag = None;
                     // Always tell the renderer: the bar it shows is no longer dragged.
                     self.bar_hover = self.bar_at(layout);
-                    out.push(Intent::BarHover(self.bar_hover.map(|g| (g, false))));
+                    out.push(Intent::BarHighlight);
                     return out;
                 }
                 _ => {}
@@ -397,9 +402,7 @@ impl Pointer {
             return;
         }
         self.bar_hover = hover;
-        out.push(Intent::BarHover(
-            hover.map(|g| (g, self.bar_drag.is_some())),
-        ));
+        out.push(Intent::BarHighlight);
     }
 
     fn drag_bar(&mut self, id: u64, layout: &Layout, out: &mut Vec<Intent>) {
@@ -579,6 +582,7 @@ mod tests {
         // The right edge of grid 2 is at x = 200; the bar zone is 10 px wide.
         p.moved((195.0, 10.0), no_mods(), &l);
         let mut all = p.button(ElementState::Pressed, MouseButton::Left, no_mods(), &l);
+        assert_eq!(p.bar_highlight(), Some((2, true)));
         for y in [50.0, 100.0, 199.0] {
             all.extend(p.moved((150.0, y), no_mods(), &l));
         }
@@ -593,9 +597,9 @@ mod tests {
             .collect();
         assert!(tops.len() >= 3, "{all:?}");
         assert!(tops.windows(2).all(|w| w[0] < w[1]), "{tops:?}");
-        assert!(all.contains(&Intent::BarHover(Some((2, true)))), "{all:?}");
         // Released away from the bar, nothing is highlighted.
-        assert_eq!(all.last(), Some(&Intent::BarHover(None)));
+        assert_eq!(all.last(), Some(&Intent::BarHighlight));
+        assert_eq!(p.bar_highlight(), None);
     }
 
     #[test]
@@ -605,15 +609,17 @@ mod tests {
         let mut p = Pointer::default();
         assert_eq!(
             p.moved((195.0, 10.0), no_mods(), &l)[0],
-            Intent::BarHover(Some((2, false)))
+            Intent::BarHighlight
         );
+        assert_eq!(p.bar_highlight(), Some((2, false)));
         let again = p.moved((196.0, 10.0), no_mods(), &l);
-        assert!(!again.iter().any(|i| matches!(i, Intent::BarHover(_))));
+        assert!(!again.contains(&Intent::BarHighlight));
         // Grid 3 has no viewport, so no scrollbar either.
         assert!(
             p.moved(at(0, 39), no_mods(), &l)
-                .contains(&Intent::BarHover(None))
+                .contains(&Intent::BarHighlight)
         );
+        assert_eq!(p.bar_highlight(), None);
     }
 
     #[test]
