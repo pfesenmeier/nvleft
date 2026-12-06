@@ -9,6 +9,7 @@
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 
 use crate::editor::{EditorState, Layer, MAIN_GRID};
+use crate::geometry::Geometry;
 use crate::input::Mods;
 use crate::links::Link;
 use crate::preview::layout::Document;
@@ -16,19 +17,15 @@ use crate::preview::layout::Document;
 // What the pointer reads of the window, taken fresh for each event.
 pub struct Layout<'a> {
     pub state: &'a EditorState,
-    // Cell size in pixels.
-    pub cell: (f32, f32),
-    // The grid size sent to nvim, in columns and rows.
-    pub grid: Option<(u64, u64)>,
+    // The window's split into the grid sent to nvim and the preview panel.
+    pub geometry: Geometry,
     pub multigrid: bool,
-    pub bar_width: f32,
-    pub panel: Option<Panel<'a>>,
+    pub panel: Panel<'a>,
 }
 
-// The preview panel, when it is open.
+// What is in the preview panel, when the geometry has one.
+#[derive(Default)]
 pub struct Panel<'a> {
-    // x, y, width, height in pixels.
-    pub rect: [f32; 4],
     pub scroll: f32,
     pub text_px: f32,
     pub doc: Option<&'a Document>,
@@ -61,7 +58,6 @@ pub enum Intent {
     },
     PreviewScroll {
         dy: f32,
-        height: f32,
     },
     // Zoom in (positive) or out by whole steps.
     Zoom(i32),
@@ -218,7 +214,7 @@ impl Pointer {
             ElementState::Pressed if self.over_panel(layout) => {
                 if button == MouseButton::Left
                     && let Some((x, y)) = self.preview_point(layout)
-                    && layout.panel.as_ref().is_some_and(|p| p.doc.is_some())
+                    && layout.panel.doc.is_some()
                 {
                     out.push(Intent::PreviewClick { x, y });
                 }
@@ -254,19 +250,16 @@ impl Pointer {
             }
             return out;
         }
-        if let Some(panel) = layout.panel.as_ref().filter(|_| self.over_panel(layout)) {
-            let step = panel.text_px * 1.5;
+        if self.over_panel(layout) {
+            let step = layout.panel.text_px * 1.5;
             let dy = match delta {
                 MouseScrollDelta::LineDelta(_, y) => -y * 3.0 * step,
                 MouseScrollDelta::PixelDelta(p) => -p.y as f32,
             };
-            out.push(Intent::PreviewScroll {
-                dy,
-                height: panel.rect[3],
-            });
+            out.push(Intent::PreviewScroll { dy });
             return out;
         }
-        let (cell_w, cell_h) = layout.cell;
+        let (cell_w, cell_h) = layout.geometry.cell;
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 (x as f64 * self.wheel_lines.0, y as f64 * self.wheel_lines.1)
@@ -307,8 +300,8 @@ impl Pointer {
     }
 
     fn cell(&self, layout: &Layout) -> Option<(u64, u64)> {
-        let (cell_w, cell_h) = layout.cell;
-        let (cols, rows) = layout.grid?;
+        let (cell_w, cell_h) = layout.geometry.cell;
+        let (cols, rows) = layout.geometry.grid_size();
         let col = (self.pos.0 / cell_w as f64).max(0.0) as u64;
         let row = (self.pos.1 / cell_h as f64).max(0.0) as u64;
         Some((
@@ -357,24 +350,23 @@ impl Pointer {
 
     fn over_panel(&self, layout: &Layout) -> bool {
         layout
-            .panel
-            .as_ref()
-            .is_some_and(|p| self.pos.0 >= p.rect[0] as f64)
+            .geometry
+            .panel_rect()
+            .is_some_and(|[x, ..]| self.pos.0 >= x as f64)
     }
 
     fn preview_point(&self, layout: &Layout) -> Option<(f32, f32)> {
-        let panel = layout.panel.as_ref()?;
-        let [px, py, pw, ph] = panel.rect;
+        let [px, py, pw, ph] = layout.geometry.panel_rect()?;
         let (x, y) = (self.pos.0 as f32 - px, self.pos.1 as f32 - py);
         if x < 0.0 || y < 0.0 || x >= pw || y >= ph {
             return None;
         }
-        Some((x, y + panel.scroll))
+        Some((x, y + layout.panel.scroll))
     }
 
     // The right edge, top and height of a window grid, in pixels.
     fn window_rect(layout: &Layout, id: u64) -> Option<(f64, f64, f64)> {
-        let (cw, ch) = layout.cell;
+        let (cw, ch) = layout.geometry.cell;
         let p = layout.state.placements.get(&id)?;
         let g = layout.state.grids.get(&id)?;
         Some((
@@ -386,7 +378,7 @@ impl Pointer {
 
     // The window whose scrollbar is under the pointer.
     fn bar_at(&self, layout: &Layout) -> Option<u64> {
-        let zone = (layout.bar_width * 2.0).max(10.0) as f64;
+        let zone = (layout.geometry.bar_width() * 2.0).max(10.0) as f64;
         let (row, col) = self.cell(layout)?;
         let (id, _, _) = layout.state.grid_at(row as i64, col as i64)?;
         let p = layout.state.placements.get(&id)?;
@@ -444,8 +436,7 @@ impl Pointer {
                 self.preview_point(layout).is_some_and(|(x, y)| {
                     layout
                         .panel
-                        .as_ref()
-                        .and_then(|p| p.doc)
+                        .doc
                         .is_some_and(|doc| doc.link_at(x, y).is_some())
                 })
             } else {
@@ -528,11 +519,18 @@ mod tests {
     fn layout(state: &EditorState, multigrid: bool) -> Layout<'_> {
         Layout {
             state,
-            cell: CELL,
-            grid: Some((40, 10)),
+            geometry: grid(40, 10),
             multigrid,
-            bar_width: 4.0,
-            panel: None,
+            panel: Panel::default(),
+        }
+    }
+
+    // A window of `cols` by `rows` cells, without the preview.
+    fn grid(cols: u32, rows: u32) -> Geometry {
+        Geometry {
+            surface: (cols * CELL.0 as u32, rows * CELL.1 as u32),
+            cell: CELL,
+            panel: 0.0,
         }
     }
 
@@ -698,7 +696,7 @@ mod tests {
             RedrawEvent::Flush,
         ]);
         let l = Layout {
-            grid: Some((40, 2)),
+            geometry: grid(40, 2),
             ..layout(&s, false)
         };
         let mut p = Pointer::default();
@@ -721,15 +719,20 @@ mod tests {
     #[test]
     fn the_preview_panel_takes_clicks_and_the_wheel() {
         let s = split();
+        // 30 columns for nvim, and the panel from x = 300.
         let l = Layout {
-            panel: Some(Panel {
-                rect: [300.0, 0.0, 100.0, 200.0],
+            geometry: Geometry {
+                panel: 0.25,
+                ..grid(40, 10)
+            },
+            panel: Panel {
                 scroll: 50.0,
                 text_px: 10.0,
                 doc: None,
-            }),
+            },
             ..layout(&s, false)
         };
+        assert_eq!(l.geometry.panel_rect(), Some([300.0, 0.0, 100.0, 200.0]));
         let mut p = Pointer::default();
         // Moves over the panel don't reach nvim.
         assert_eq!(mice(&p.moved((350.0, 20.0), no_mods(), &l)), []);
@@ -744,17 +747,15 @@ mod tests {
         );
         assert_eq!(
             p.wheel(MouseScrollDelta::LineDelta(0.0, -1.0), no_mods(), &l),
-            [Intent::PreviewScroll {
-                dy: 45.0,
-                height: 200.0
-            }]
+            [Intent::PreviewScroll { dy: 45.0 }]
         );
         // A drag that started in the editor still reaches nvim over the panel.
         p.set_position(at(1, 1));
         p.button(ElementState::Pressed, MouseButton::Left, no_mods(), &l);
         let drag = p.moved((350.0, 30.0), no_mods(), &l);
-        assert_eq!(mice(&drag), [("left", "drag", 0, 1, 35)]);
+        // It stops at nvim's last column, the one left of the panel.
+        assert_eq!(mice(&drag), [("left", "drag", 0, 1, 29)]);
         let release = p.button(ElementState::Released, MouseButton::Left, no_mods(), &l);
-        assert_eq!(mice(&release), [("left", "release", 0, 1, 35)]);
+        assert_eq!(mice(&release), [("left", "release", 0, 1, 29)]);
     }
 }

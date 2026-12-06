@@ -16,17 +16,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::clipboard::Clip;
 use crate::config::Config;
 use crate::editor::{EditorState, MAIN_GRID};
+use crate::geometry::Geometry;
 use crate::images::{Done, ImageStore};
 use crate::input::{self, Mods};
-use crate::kitty::Source;
 use crate::latency::Latency;
 use crate::links::Link;
 use crate::nvim::redraw::RedrawEvent;
 use crate::nvim::{NvimCommand, NvimEvent};
 use crate::platform;
 use crate::pointer::{self, Intent, Pointer};
-use crate::preview::layout::Params;
-use crate::preview::{ImageSource, LinkTarget, Preview, PreviewEvent, PreviewMsg};
+use crate::preview::PreviewMsg;
+use crate::preview::pane::{self, Look, Pane};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
 use crate::settings::{Effect, SettingsRequest};
@@ -90,7 +90,7 @@ pub struct App {
     geometry: Option<WindowState>,
     hidden_since: Option<Instant>,
     cloaked: bool,
-    preview: Preview,
+    pane: Pane,
     images: ImageStore,
     cell_sent: Option<(f32, f32)>,
 }
@@ -145,9 +145,12 @@ impl App {
     ) -> Self {
         let latency = config.latency.then(Latency::default);
         let preview_proxy = proxy.clone();
-        let preview = Preview::new(Arc::new(move |msg| {
-            let _ = preview_proxy.send_event(UserEvent::PreviewMsg(msg));
-        }));
+        let pane = Pane::new(
+            Arc::new(move |msg| {
+                let _ = preview_proxy.send_event(UserEvent::PreviewMsg(msg));
+            }),
+            config.preview_width,
+        );
         let images_proxy = proxy.clone();
         let images = ImageStore::spawn(move |done| {
             let _ = images_proxy.send_event(UserEvent::Images(done));
@@ -187,7 +190,7 @@ impl App {
             geometry: None,
             hidden_since: Some(Instant::now()),
             cloaked: false,
-            preview,
+            pane,
             images,
             cell_sent: None,
         }
@@ -420,13 +423,8 @@ impl App {
                 }
             }
             Effect::PanelWidth => {
-                if self.preview.open {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_panel(self.config.preview_width);
-                    }
-                    self.sync_grid_size();
-                    self.refresh_preview();
-                }
+                let effects = self.pane.set_width(self.config.preview_width);
+                self.on_pane(effects);
             }
             Effect::Preview => self.refresh_preview(),
             Effect::Ime => self.update_ime(),
@@ -460,20 +458,18 @@ impl App {
         }
     }
 
+    // Tells the preview pane how its text looks now, and lets it lay the
+    // document out again if that or anything else it depends on changed.
     fn refresh_preview(&mut self) {
-        if !self.preview.open {
-            return;
-        }
         let Some(renderer) = &self.renderer else {
             return;
         };
-        let Some([_, _, width, _]) = renderer.panel_rect() else {
+        if !self.pane.is_open() {
             return;
-        };
+        }
         let scale = renderer.scale() as f32;
         let defaults = self.state.hl.defaults();
-        let params = Params {
-            width,
+        self.pane.set_look(Look {
             scale: scale * self.zoom,
             size: match self.config.preview_font_size {
                 Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
@@ -483,47 +479,37 @@ impl App {
                 .or_else(|| platform::PREVIEW_FONT.map(str::to_string)),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
-            theme: self.preview.theme(defaults.fg, defaults.bg),
-            images: self.images.preview_sizes(),
-        };
-        self.preview.request_layout(params, || renderer.font_db());
+            fg: defaults.fg,
+            bg: defaults.bg,
+        });
+        self.pane.layout(&self.images, || renderer.font_db());
     }
 
-    // A click at a point of the preview document.
-    fn click_preview(&mut self, x: f32, y: f32) {
-        let Some(doc) = self.preview.doc.clone() else {
-            return;
-        };
-        let Some(url) = doc.link_at(x, y) else {
-            let line = doc.line_at(y) + 1;
-            self.send(NvimCommand::Lua(
-                "_G.nvright_preview.goto_line(...)".into(),
-                vec![line.into()],
-            ));
-            return;
-        };
-        match crate::preview::link_target(url) {
-            LinkTarget::Anchor(anchor) => {
-                if let Some(target) = doc.target(&anchor) {
-                    let margin = self.renderer.as_ref().map_or(0.0, Renderer::text_size_px);
-                    self.preview.manual_scroll = Some((target - margin).max(0.0));
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                }
+    fn on_pane(&mut self, effects: Vec<pane::Effect>) {
+        for effect in effects {
+            match effect {
+                pane::Effect::Resize => self.sync_grid_size(),
+                pane::Effect::Redraw => self.request_redraw(),
+                pane::Effect::GotoLine(line) => self.send(NvimCommand::Lua(
+                    "_G.nvright_preview.goto_line(...)".into(),
+                    vec![line.into()],
+                )),
+                pane::Effect::OpenFile(path) => self.send(NvimCommand::Lua(
+                    "_G.nvright_preview.open_file(...)".into(),
+                    vec![path.into()],
+                )),
+                pane::Effect::OpenUrl(url) => crate::preview::open_url(&url),
             }
-            LinkTarget::Web(url) => crate::preview::open_url(&url),
-            LinkTarget::File(path) => self.send(NvimCommand::Lua(
-                "_G.nvright_preview.open_file(...)".into(),
-                vec![path.into()],
-            )),
-            LinkTarget::Unsupported => log::info!("preview: unsupported link: {url}"),
         }
+        self.refresh_preview();
     }
 
     fn on_nvim(&mut self, event: NvimEvent) {
         match event {
-            NvimEvent::Preview(event) => self.on_preview(event),
+            NvimEvent::Preview(event) => {
+                let effects = self.pane.on_nvim(event, &mut self.images);
+                self.on_pane(effects);
+            }
             NvimEvent::Kitty(event) => {
                 if self.images.on_kitty(event) {
                     self.request_redraw();
@@ -579,80 +565,6 @@ impl App {
             }
             NvimEvent::Badge(errors, percent) => self.on_badge(errors, percent),
             NvimEvent::Attention => self.attention(),
-        }
-    }
-
-    fn on_preview(&mut self, event: PreviewEvent) {
-        let epoch = self.preview.image_epoch;
-        let toggled = self.preview.apply(event);
-        if epoch != self.preview.image_epoch || !self.preview.open {
-            self.images.clear_preview();
-        }
-        if toggled {
-            let fraction = if self.preview.open {
-                self.config.preview_width
-            } else {
-                0.0
-            };
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_panel(fraction);
-            }
-            self.sync_grid_size();
-        }
-        self.refresh_preview();
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
-
-    fn on_preview_msg(&mut self, msg: PreviewMsg) {
-        match msg {
-            PreviewMsg::Laid(generation, doc) => {
-                let missing = doc.missing_images.clone();
-                if !self.preview.laid(generation, doc) {
-                    return;
-                }
-                self.load_preview_images(missing);
-            }
-            PreviewMsg::Downloaded { epoch, url, bytes } => {
-                if epoch != self.preview.image_epoch {
-                    return;
-                }
-                match bytes {
-                    Ok(bytes) => self.images.load_preview(&url, Source::Data(bytes)),
-                    Err(err) => {
-                        log::warn!("preview: image {url} not downloaded: {err}");
-                        self.images.fail_preview(&url);
-                        self.refresh_preview();
-                    }
-                }
-            }
-        }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
-
-    // Starts loading the document's images that the store does not have yet.
-    fn load_preview_images(&mut self, urls: Vec<String>) {
-        self.images.set_fonts(|| self.preview.svg_fonts());
-        let mut failed = false;
-        for url in urls {
-            if !self.images.want_preview(&url) {
-                continue;
-            }
-            match self.preview.image_source(&url) {
-                Some(ImageSource::File(path)) => self.images.load_preview(&url, Source::File(path)),
-                Some(ImageSource::Web(web)) => self.preview.download(url, web),
-                None => {
-                    log::info!("preview: unsupported image: {url}");
-                    self.images.fail_preview(&url);
-                    failed = true;
-                }
-            }
-        }
-        if failed {
-            self.refresh_preview();
         }
     }
 
@@ -937,11 +849,23 @@ impl App {
         }
     }
 
+    // The window's split between the grid and the preview pane.
+    fn geometry(&self) -> Option<Geometry> {
+        let renderer = self.renderer.as_ref()?;
+        Some(Geometry {
+            surface: renderer.surface_size(),
+            cell: renderer.cell_size(),
+            panel: self.pane.fraction(),
+        })
+    }
+
+    // Brings nvim's grid and the preview pane up to date with the geometry.
     fn sync_grid_size(&mut self) {
-        let Some(renderer) = &self.renderer else {
+        let Some(geometry) = self.geometry() else {
             return;
         };
-        let size = renderer.grid_size();
+        self.pane.set_geometry(&geometry);
+        let size = geometry.grid_size();
         if self.requested_grid != Some(size) {
             self.requested_grid = Some(size);
             let (cols, rows) = size;
@@ -1017,21 +941,18 @@ impl App {
 
     // Route a pointer event against the current layout and carry out what it asks.
     fn route(&mut self, event: impl FnOnce(&mut Pointer, &pointer::Layout) -> Vec<Intent>) {
-        let Some(renderer) = &self.renderer else {
+        let (Some(geometry), Some(renderer)) = (self.geometry(), &self.renderer) else {
             return;
         };
         let layout = pointer::Layout {
             state: &self.state,
-            cell: renderer.cell_size(),
-            grid: self.requested_grid,
+            geometry,
             multigrid: self.config.multigrid,
-            bar_width: renderer.bar_width(),
-            panel: renderer.panel_rect().map(|rect| pointer::Panel {
-                rect,
-                scroll: renderer.preview_scroll(),
+            panel: pointer::Panel {
+                scroll: self.pane.scroll(),
                 text_px: renderer.text_size_px(),
-                doc: self.preview.doc.as_deref(),
-            }),
+                doc: self.pane.doc(),
+            },
         };
         for intent in event(&mut self.pointer, &layout) {
             self.carry_out(intent);
@@ -1060,11 +981,13 @@ impl App {
                 vec![win.into(), top.into()],
             )),
             Intent::FollowLink { grid, link } => self.follow(grid, link),
-            Intent::PreviewClick { x, y } => self.click_preview(x, y),
-            Intent::PreviewScroll { dy, height } => {
-                let current = self.renderer.as_ref().map_or(0.0, Renderer::preview_scroll);
-                self.preview.scroll_by(current, dy, height);
-                self.request_redraw();
+            Intent::PreviewClick { x, y } => {
+                let effects = self.pane.click(x, y);
+                self.on_pane(effects);
+            }
+            Intent::PreviewScroll { dy } => {
+                let effects = self.pane.wheel(dy);
+                self.on_pane(effects);
             }
             Intent::Zoom(steps) => self.set_zoom(self.zoom * ZOOM_STEP.powi(steps)),
             Intent::BarHover(hover) => {
@@ -1300,8 +1223,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_preview();
             }
             WindowEvent::RedrawRequested => {
-                let result = renderer.render(&mut self.state, &self.images, &self.preview);
-                self.animating = renderer.animating();
+                let duration = Duration::from_millis(self.config.scroll_animation_ms);
+                let scrolling = self.pane.tick(Instant::now(), duration);
+                let result = renderer.render(&mut self.state, &self.images, self.pane.paint());
+                self.animating = renderer.animating() || scrolling;
                 self.images.end_frame();
                 let busy = self.animating || self.hidden_since.is_some();
                 match &self.vsync {
@@ -1357,20 +1282,20 @@ impl ApplicationHandler<UserEvent> for App {
                 log::info!("attached to the new server");
                 self.state = EditorState::default();
                 self.images.reset();
-                self.preview.reset();
                 self.cell_sent = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.reset_animations();
-                    renderer.set_panel(0.0);
                 }
                 self.requested_grid = None;
-                self.sync_grid_size();
+                let effects = self.pane.reset(&mut self.images);
+                self.on_pane(effects);
             }
             UserEvent::Nvim(event) => self.on_nvim(event),
             UserEvent::Images(done) => {
                 let loaded = matches!(done, Done::Loaded(..));
                 if self.images.done(done) {
                     if loaded {
+                        self.pane.image_sized();
                         self.refresh_preview();
                     }
                     self.request_redraw();
@@ -1399,7 +1324,10 @@ impl ApplicationHandler<UserEvent> for App {
                     recent.save();
                 }
             }
-            UserEvent::PreviewMsg(msg) => self.on_preview_msg(msg),
+            UserEvent::PreviewMsg(msg) => {
+                let effects = self.pane.on_msg(msg, &mut self.images);
+                self.on_pane(effects);
+            }
             UserEvent::Open(requests) => self.on_open(requests),
             UserEvent::Menu(action) => self.on_menu(action),
             UserEvent::Quit => self.quit(event_loop),

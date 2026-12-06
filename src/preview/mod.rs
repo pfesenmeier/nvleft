@@ -1,4 +1,5 @@
 pub mod layout;
+pub mod pane;
 pub mod parse;
 
 use std::collections::HashMap;
@@ -137,18 +138,20 @@ struct Job {
 
 pub type Sink = Arc<dyn Fn(PreviewMsg) + Send + Sync>;
 
-pub struct Preview {
-    pub open: bool,
+// The previewed document: its text, its layout on the worker, its scroll
+// target and where its images come from. `pane::Pane` is its interface.
+struct Preview {
+    open: bool,
     path: String,
     distro: String,
     text: Option<Arc<str>>,
     highlights: Arc<[Highlight]>,
     colors: HashMap<String, u32>,
-    pub view: (u32, u32, u32),
-    pub doc: Option<Arc<Document>>,
-    pub manual_scroll: Option<f32>,
+    view: (u32, u32, u32),
+    doc: Option<Arc<Document>>,
+    manual_scroll: Option<f32>,
     // Changes when the document's images are another document's.
-    pub image_epoch: u64,
+    image_epoch: u64,
     generation: u64,
     last_job: Option<(Arc<str>, Params)>,
     sink: Sink,
