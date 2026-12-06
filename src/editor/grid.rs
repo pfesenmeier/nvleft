@@ -74,21 +74,35 @@ impl Default for Cell {
     }
 }
 
+static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+
+// The revision the next change to a row will get. Revisions only grow, so a
+// row changed since `rev` was read has a larger one.
+pub fn current_rev() -> u64 {
+    NEXT_REV.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub id: u64,
     pub cells: Vec<Cell>,
-    pub dirty: bool,
+    // Changes whenever `cells` (or how they are drawn) does, so that whoever
+    // caches a drawn row can tell it is stale without clearing a flag here.
+    pub rev: u64,
 }
 
 impl Row {
-    fn new(width: usize) -> Self {
+    pub fn new(width: usize) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             cells: vec![Cell::default(); width],
-            dirty: true,
+            rev: NEXT_REV.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    pub fn touch(&mut self) {
+        self.rev = NEXT_REV.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -122,21 +136,19 @@ impl Grid {
         self.rows.resize_with(height, || Row::new(width));
         for row in &mut self.rows {
             row.cells.resize(width, Cell::default());
-            row.dirty = true;
+            row.touch();
         }
     }
 
     pub fn clear(&mut self) {
         for row in &mut self.rows {
             row.cells.fill(Cell::default());
-            row.dirty = true;
+            row.touch();
         }
     }
 
-    pub fn mark_all_dirty(&mut self) {
-        for row in &mut self.rows {
-            row.dirty = true;
-        }
+    pub fn touch_all(&mut self) {
+        self.rows.iter_mut().for_each(Row::touch);
     }
 
     pub fn line(
@@ -151,7 +163,7 @@ impl Grid {
             log::warn!("grid_line outside the grid: row {row} ≥ {}", self.height);
             return;
         };
-        row.dirty = true;
+        row.touch();
         let mut col = col_start;
         let mut hl = 0;
         for cell in cells {
@@ -184,7 +196,7 @@ impl Grid {
         let n = rows.unsigned_abs() as usize;
         let region = bot - top;
         if n >= region {
-            self.rows[top..bot].iter_mut().for_each(|r| r.dirty = true);
+            self.rows[top..bot].iter_mut().for_each(Row::touch);
             return;
         }
 
@@ -192,22 +204,22 @@ impl Grid {
             let slice = &mut self.rows[top..bot];
             if rows > 0 {
                 slice.rotate_left(n);
-                slice[region - n..].iter_mut().for_each(|r| r.dirty = true);
+                slice[region - n..].iter_mut().for_each(Row::touch);
             } else {
                 slice.rotate_right(n);
-                slice[..n].iter_mut().for_each(|r| r.dirty = true);
+                slice[..n].iter_mut().for_each(Row::touch);
             }
         } else {
             if rows > 0 {
                 for dst in top..bot - n {
                     self.copy_cols(dst + n, dst, left, right);
                 }
-                (bot - n..bot).for_each(|r| self.rows[r].dirty = true);
+                (bot - n..bot).for_each(|r| self.rows[r].touch());
             } else {
                 for dst in (top + n..bot).rev() {
                     self.copy_cols(dst - n, dst, left, right);
                 }
-                (top..top + n).for_each(|r| self.rows[r].dirty = true);
+                (top..top + n).for_each(|r| self.rows[r].touch());
             }
         }
     }
@@ -221,7 +233,7 @@ impl Grid {
             (&b[0], &mut a[dst])
         };
         dst_row.cells[left..right].copy_from_slice(&src_row.cells[left..right]);
-        dst_row.dirty = true;
+        dst_row.touch();
     }
 
     pub fn row_cells(&self, row: usize, text: &TextInterner) -> Vec<String> {

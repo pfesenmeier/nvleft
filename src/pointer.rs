@@ -9,7 +9,7 @@
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 
 use crate::editor::{EditorState, Layer, MAIN_GRID};
-use crate::geometry::Geometry;
+use crate::geometry::{CellSize, Geometry, GridSize};
 use crate::input::Mods;
 use crate::links::Link;
 use crate::preview::layout::Document;
@@ -61,8 +61,8 @@ pub enum Intent {
     },
     // Zoom in (positive) or out by whole steps.
     Zoom(i32),
-    // The scrollbar to highlight, and whether it is being dragged.
-    BarHover(Option<(u64, bool)>),
+    // The scrollbar highlight changed: see `Pointer::bar_highlight`.
+    BarHighlight,
     // Show the hand cursor (over a link) or the default one.
     LinkCursor(bool),
     // Input to time for the latency report: kind and detail.
@@ -119,6 +119,11 @@ fn button_name(button: MouseButton) -> Option<&'static str> {
 }
 
 impl Pointer {
+    // The scrollbar to highlight, by grid, and whether it is being dragged.
+    pub fn bar_highlight(&self) -> Option<(u64, bool)> {
+        self.bar_hover.map(|g| (g, self.bar_drag.is_some()))
+    }
+
     pub fn set_wheel_lines(&mut self, cols: f64, lines: f64) {
         self.wheel_lines = (cols, lines);
     }
@@ -204,7 +209,7 @@ impl Pointer {
                     self.bar_drag = None;
                     // Always tell the renderer: the bar it shows is no longer dragged.
                     self.bar_hover = self.bar_at(layout);
-                    out.push(Intent::BarHover(self.bar_hover.map(|g| (g, false))));
+                    out.push(Intent::BarHighlight);
                     return out;
                 }
                 _ => {}
@@ -259,7 +264,10 @@ impl Pointer {
             out.push(Intent::PreviewScroll { dy });
             return out;
         }
-        let (cell_w, cell_h) = layout.geometry.cell;
+        let CellSize {
+            width: cell_w,
+            height: cell_h,
+        } = layout.geometry.cell;
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 (x as f64 * self.wheel_lines.0, y as f64 * self.wheel_lines.1)
@@ -300,8 +308,11 @@ impl Pointer {
     }
 
     fn cell(&self, layout: &Layout) -> Option<(u64, u64)> {
-        let (cell_w, cell_h) = layout.geometry.cell;
-        let (cols, rows) = layout.geometry.grid_size();
+        let CellSize {
+            width: cell_w,
+            height: cell_h,
+        } = layout.geometry.cell;
+        let GridSize { cols, rows } = layout.geometry.grid_size();
         let col = (self.pos.0 / cell_w as f64).max(0.0) as u64;
         let row = (self.pos.1 / cell_h as f64).max(0.0) as u64;
         Some((
@@ -352,13 +363,13 @@ impl Pointer {
         layout
             .geometry
             .panel_rect()
-            .is_some_and(|[x, ..]| self.pos.0 >= x as f64)
+            .is_some_and(|r| self.pos.0 >= r.x as f64)
     }
 
     fn preview_point(&self, layout: &Layout) -> Option<(f32, f32)> {
-        let [px, py, pw, ph] = layout.geometry.panel_rect()?;
-        let (x, y) = (self.pos.0 as f32 - px, self.pos.1 as f32 - py);
-        if x < 0.0 || y < 0.0 || x >= pw || y >= ph {
+        let panel = layout.geometry.panel_rect()?;
+        let (x, y) = (self.pos.0 as f32 - panel.x, self.pos.1 as f32 - panel.y);
+        if x < 0.0 || y < 0.0 || x >= panel.w || y >= panel.h {
             return None;
         }
         Some((x, y + layout.panel.scroll))
@@ -366,7 +377,10 @@ impl Pointer {
 
     // The right edge, top and height of a window grid, in pixels.
     fn window_rect(layout: &Layout, id: u64) -> Option<(f64, f64, f64)> {
-        let (cw, ch) = layout.geometry.cell;
+        let CellSize {
+            width: cw,
+            height: ch,
+        } = layout.geometry.cell;
         let p = layout.state.placements.get(&id)?;
         let g = layout.state.grids.get(&id)?;
         Some((
@@ -397,9 +411,7 @@ impl Pointer {
             return;
         }
         self.bar_hover = hover;
-        out.push(Intent::BarHover(
-            hover.map(|g| (g, self.bar_drag.is_some())),
-        ));
+        out.push(Intent::BarHighlight);
     }
 
     fn drag_bar(&mut self, id: u64, layout: &Layout, out: &mut Vec<Intent>) {
@@ -529,7 +541,10 @@ mod tests {
     fn grid(cols: u32, rows: u32) -> Geometry {
         Geometry {
             surface: (cols * CELL.0 as u32, rows * CELL.1 as u32),
-            cell: CELL,
+            cell: CellSize {
+                width: CELL.0,
+                height: CELL.1,
+            },
             panel: 0.0,
         }
     }
@@ -579,6 +594,7 @@ mod tests {
         // The right edge of grid 2 is at x = 200; the bar zone is 10 px wide.
         p.moved((195.0, 10.0), no_mods(), &l);
         let mut all = p.button(ElementState::Pressed, MouseButton::Left, no_mods(), &l);
+        assert_eq!(p.bar_highlight(), Some((2, true)));
         for y in [50.0, 100.0, 199.0] {
             all.extend(p.moved((150.0, y), no_mods(), &l));
         }
@@ -593,9 +609,9 @@ mod tests {
             .collect();
         assert!(tops.len() >= 3, "{all:?}");
         assert!(tops.windows(2).all(|w| w[0] < w[1]), "{tops:?}");
-        assert!(all.contains(&Intent::BarHover(Some((2, true)))), "{all:?}");
         // Released away from the bar, nothing is highlighted.
-        assert_eq!(all.last(), Some(&Intent::BarHover(None)));
+        assert_eq!(all.last(), Some(&Intent::BarHighlight));
+        assert_eq!(p.bar_highlight(), None);
     }
 
     #[test]
@@ -605,15 +621,17 @@ mod tests {
         let mut p = Pointer::default();
         assert_eq!(
             p.moved((195.0, 10.0), no_mods(), &l)[0],
-            Intent::BarHover(Some((2, false)))
+            Intent::BarHighlight
         );
+        assert_eq!(p.bar_highlight(), Some((2, false)));
         let again = p.moved((196.0, 10.0), no_mods(), &l);
-        assert!(!again.iter().any(|i| matches!(i, Intent::BarHover(_))));
+        assert!(!again.contains(&Intent::BarHighlight));
         // Grid 3 has no viewport, so no scrollbar either.
         assert!(
             p.moved(at(0, 39), no_mods(), &l)
-                .contains(&Intent::BarHover(None))
+                .contains(&Intent::BarHighlight)
         );
+        assert_eq!(p.bar_highlight(), None);
     }
 
     #[test]
@@ -732,7 +750,13 @@ mod tests {
             },
             ..layout(&s, false)
         };
-        assert_eq!(l.geometry.panel_rect(), Some([300.0, 0.0, 100.0, 200.0]));
+        let panel = crate::geometry::Rect {
+            x: 300.0,
+            y: 0.0,
+            w: 100.0,
+            h: 200.0,
+        };
+        assert_eq!(l.geometry.panel_rect(), Some(panel));
         let mut p = Pointer::default();
         // Moves over the panel don't reach nvim.
         assert_eq!(mice(&p.moved((350.0, 20.0), no_mods(), &l)), []);

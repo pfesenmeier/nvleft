@@ -13,7 +13,7 @@ use cosmic_text::fontdb::Database;
 
 use super::layout::{Document, Params};
 use super::{ImageSource, LinkTarget, Preview, PreviewEvent, PreviewMsg, Sink};
-use crate::geometry::Geometry;
+use crate::geometry::{Geometry, Rect};
 use crate::images::ImageStore;
 use crate::kitty::Source;
 
@@ -46,7 +46,7 @@ pub enum Effect {
 
 // What the renderer draws: `doc` at `rect`, scrolled by `scroll` pixels.
 pub struct Paint<'a> {
-    pub rect: [f32; 4],
+    pub rect: Rect,
     pub doc: &'a Arc<Document>,
     pub scroll: f32,
 }
@@ -55,7 +55,7 @@ pub struct Pane {
     preview: Preview,
     // The pane's share of the window's width while it is open.
     width: f32,
-    rect: Option<[f32; 4]>,
+    rect: Option<Rect>,
     look: Option<Look>,
     // Whether the layout's inputs changed since it was last asked for.
     stale: bool,
@@ -122,7 +122,7 @@ impl Pane {
         if rect == self.rect {
             return;
         }
-        if rect.map(|r| r[2]) != self.rect.map(|r| r[2]) {
+        if rect.map(|r| r.w) != self.rect.map(|r| r.w) {
             self.stale = true;
         }
         self.rect = rect;
@@ -212,7 +212,7 @@ impl Pane {
         if !self.stale || !self.is_open() {
             return;
         }
-        let (Some(look), Some([_, _, width, _])) = (&self.look, self.rect) else {
+        let (Some(look), Some(Rect { w: width, .. })) = (&self.look, self.rect) else {
             return;
         };
         let params = Params {
@@ -232,7 +232,7 @@ impl Pane {
     // Scrolls by `dy` pixels, from where the pane is headed or, if it follows
     // nvim, from where it is now.
     pub fn wheel(&mut self, dy: f32) -> Vec<Effect> {
-        let Some([_, _, _, height]) = self.rect else {
+        let Some(Rect { h: height, .. }) = self.rect else {
             return vec![];
         };
         self.preview.scroll_by(self.scroll, dy, height);
@@ -268,7 +268,7 @@ impl Pane {
     // Moves the scroll position toward its target, easing over `duration`.
     // Returns whether it is still on its way.
     pub fn tick(&mut self, now: Instant, duration: Duration) -> bool {
-        let (Some([_, _, _, height]), true) = (self.rect, self.doc().is_some()) else {
+        let (Some(Rect { h: height, .. }), true) = (self.rect, self.doc().is_some()) else {
             self.tick = None;
             return false;
         };
@@ -335,7 +335,10 @@ mod tests {
     fn geometry(panel: f32) -> Geometry {
         Geometry {
             surface: (800, 200),
-            cell: (10.0, 20.0),
+            cell: crate::geometry::CellSize {
+                width: 10.0,
+                height: 20.0,
+            },
             panel,
         }
     }

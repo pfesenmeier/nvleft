@@ -3,10 +3,10 @@ mod highlight;
 
 use std::collections::HashMap;
 
-pub use grid::{Cell, CellText, Grid, Row, TextInterner};
+pub use grid::{Cell, CellText, Grid, Row, TextInterner, current_rev};
 pub use highlight::HlTable;
 
-use crate::nvim::redraw::{GridId, ModeInfo, RedrawEvent, Viewport};
+use crate::nvim::redraw::{GridId, Mode, ModeInfo, RedrawEvent, Viewport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridChange {
@@ -62,24 +62,78 @@ pub struct Placement {
 
 pub const MAIN_GRID: GridId = 1;
 
+// Text an input method is composing, drawn at the cursor until it is committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preedit {
     pub text: String,
     // Byte offset of the input method's caret in `text`.
     pub caret: Option<usize>,
+    // `text` as grid cells, a wide character taking two.
+    pub cells: Vec<Cell>,
+    // The cell the caret is before, if the input method shows one.
+    pub caret_col: Option<usize>,
 }
 
-impl EditorState {
-    // Modes that take text, where an input method should compose.
-    pub fn takes_text(&self) -> bool {
-        let m = self.mode_name.as_str();
-        m.starts_with("insert")
-            || m.starts_with("replace")
-            || m == "terminal"
-            || matches!(m, "cmdline_normal" | "cmdline_insert" | "cmdline_replace")
+impl Preedit {
+    // None for empty text, which means there is nothing being composed.
+    pub fn new(text: String, caret: Option<usize>, interner: &mut TextInterner) -> Option<Self> {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+
+        if text.is_empty() {
+            return None;
+        }
+        let mut cells = Vec::new();
+        let mut caret_col = None;
+        for (byte, grapheme) in text.grapheme_indices(true) {
+            if caret == Some(byte) {
+                caret_col = Some(cells.len());
+            }
+            cells.push(Cell {
+                text: interner.intern(grapheme),
+                hl: 0,
+            });
+            if grapheme.width() > 1 {
+                cells.push(Cell {
+                    text: CellText::EMPTY,
+                    hl: 0,
+                });
+            }
+        }
+        if caret == Some(text.len()) {
+            caret_col = Some(cells.len());
+        }
+        Some(Self {
+            text,
+            caret,
+            cells,
+            caret_col,
+        })
     }
 }
 
+// What the GUI draws over the grids that Neovim didn't send as grid content:
+// from the input method and from the nvim-side extensions.
+#[derive(Debug, Default)]
+pub struct Overlays {
+    pub preedit: Option<Preedit>,
+    // Extra cursors from the multicursor extension, 1-based (row, col) on the screen.
+    pub mcursors: Vec<(u32, u32)>,
+    pub marks: crate::scrollbar::Marks,
+}
+
+// What happened in the grids since the last flush, for whoever shows them.
+#[derive(Debug, Default, PartialEq)]
+pub struct Flushed {
+    // Scrolls and edits for the renderer to animate.
+    pub changes: Vec<GridChange>,
+    // A new window title, if Neovim set one.
+    pub title: Option<String>,
+    // Neovim rang the bell.
+    pub bell: bool,
+}
+
+// Neovim's UI state, as the `ui` protocol's redraw events have described it.
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub grids: HashMap<GridId, Grid>,
@@ -89,30 +143,25 @@ pub struct EditorState {
     pub cursor: Cursor,
     pub modes: Vec<ModeInfo>,
     pub mode_idx: usize,
-    pub terminal_mode: bool,
-    // Name of Neovim's mode, from mode_change: "normal", "insert", "cmdline_normal", ...
-    pub mode_name: String,
-    // Text an input method is composing, drawn at the cursor until it is committed.
-    pub preedit: Option<Preedit>,
+    pub mode: Mode,
     pub busy: bool,
     pub guifont: Option<String>,
     pub linespace: i64,
-    pub title: Option<String>,
-    pub mcursors: Vec<(u32, u32)>,
     pub viewports: HashMap<GridId, Viewport>,
-    pub marks: HashMap<u64, Vec<(u32, u8)>>,
-    pub mark_colors: Vec<u32>,
-    pub changes: Vec<GridChange>,
+    // Gathered from the events since the last flush, handed out at the flush.
+    pending: Flushed,
     changed_cells: Vec<(u64, usize)>,
     flushed_cursor: Cursor,
     flushed_row: Option<(u64, Vec<Cell>)>,
 }
 
 impl EditorState {
-    pub fn apply(&mut self, batch: &[RedrawEvent]) -> bool {
+    // Applies a batch of redraw events. At a flush, returns what changed since
+    // the last one.
+    pub fn apply(&mut self, batch: &[RedrawEvent]) -> Option<Flushed> {
         let mut flushed = false;
         let mut viewport_scrolled = false;
-        let first_change = self.changes.len();
+        let first_change = self.pending.changes.len();
         for event in batch {
             match event {
                 RedrawEvent::GridResize {
@@ -121,7 +170,7 @@ impl EditorState {
                     height,
                 } => {
                     let (w, h) = (*width as usize, *height as usize);
-                    self.changes.push(GridChange::Reset { grid: *grid });
+                    self.pending.changes.push(GridChange::Reset { grid: *grid });
                     self.grids
                         .entry(*grid)
                         .and_modify(|g| g.resize(w, h))
@@ -152,7 +201,7 @@ impl EditorState {
                     rows,
                 } => {
                     // dbg!(grid, top, bot, rows);
-                    self.changes.push(GridChange::Scroll {
+                    self.pending.changes.push(GridChange::Scroll {
                         grid: *grid,
                         top: *top as usize,
                         bot: *bot as usize,
@@ -172,13 +221,13 @@ impl EditorState {
                     }
                 }
                 RedrawEvent::GridClear { grid } => {
-                    self.changes.push(GridChange::Reset { grid: *grid });
+                    self.pending.changes.push(GridChange::Reset { grid: *grid });
                     if let Some(g) = Self::grid_mut(&mut self.grids, *grid, "grid_clear") {
                         g.clear();
                     }
                 }
                 RedrawEvent::GridDestroy { grid } => {
-                    self.changes.push(GridChange::Reset { grid: *grid });
+                    self.pending.changes.push(GridChange::Reset { grid: *grid });
                     self.grids.remove(grid);
                     self.placements.remove(grid);
                     self.viewports.remove(grid);
@@ -230,18 +279,17 @@ impl EditorState {
                 }
                 RedrawEvent::HlAttrDefine { id, attr } => {
                     if self.hl.define(*id, attr.clone()) {
-                        self.mark_all_dirty();
+                        self.touch_all();
                     }
                 }
                 RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
                     self.hl.set_defaults(*fg, *bg, *sp);
-                    self.mark_all_dirty();
+                    self.touch_all();
                 }
                 RedrawEvent::ModeInfoSet { modes, .. } => self.modes = modes.clone(),
-                RedrawEvent::ModeChange { name, mode_idx } => {
+                RedrawEvent::ModeChange { mode, mode_idx } => {
                     self.mode_idx = *mode_idx;
-                    self.terminal_mode = name == "terminal";
-                    self.mode_name.clone_from(name);
+                    self.mode.clone_from(mode);
                 }
                 RedrawEvent::BusyStart => self.busy = true,
                 RedrawEvent::BusyStop => self.busy = false,
@@ -249,7 +297,8 @@ impl EditorState {
                     self.guifont = (!font.is_empty()).then(|| font.clone())
                 }
                 RedrawEvent::LineSpace(px) => self.linespace = *px,
-                RedrawEvent::SetTitle(title) => self.title = Some(title.clone()),
+                RedrawEvent::SetTitle(title) => self.pending.title = Some(title.clone()),
+                RedrawEvent::Bell => self.pending.bell = true,
                 RedrawEvent::WinViewport {
                     grid,
                     scroll_delta,
@@ -262,20 +311,17 @@ impl EditorState {
                     flushed = true;
                     self.detect_edits();
                 }
-                RedrawEvent::Restart(_)
-                | RedrawEvent::Connect(_)
-                | RedrawEvent::Bell
-                | RedrawEvent::Unhandled(_) => {}
+                RedrawEvent::Restart(_) | RedrawEvent::Connect(_) | RedrawEvent::Unhandled(_) => {}
             }
         }
         if viewport_scrolled {
-            for change in &mut self.changes[first_change..] {
+            for change in &mut self.pending.changes[first_change..] {
                 if let GridChange::Scroll { animate, .. } = change {
                     *animate = true;
                 }
             }
         }
-        flushed
+        flushed.then(|| std::mem::take(&mut self.pending))
     }
 
     fn detect_edits(&mut self) {
@@ -293,7 +339,7 @@ impl EditorState {
                 .filter(|&&(id, col)| id == row.id && (prev.col..cur.col).contains(&col))
                 .map(|&(_, col)| col);
             if let (Some(first), Some(last)) = (cols.clone().min(), cols.max()) {
-                self.changes.push(GridChange::Typed {
+                self.pending.changes.push(GridChange::Typed {
                     row_id: row.id,
                     start: first,
                     end: last + 1,
@@ -318,7 +364,7 @@ impl EditorState {
                 .rposition(|c| c.text != CellText::SPACE)
                 .map_or(0, |last| last + 1);
             if len > 0 {
-                self.changes.push(GridChange::Slide {
+                self.pending.changes.push(GridChange::Slide {
                     row_id: row.id,
                     start: cur.col,
                     end: cur.col + len,
@@ -341,7 +387,7 @@ impl EditorState {
             shadow,
         };
         if self.placements.insert(grid, placement) != Some(placement) {
-            self.changes.push(GridChange::Reset { grid });
+            self.pending.changes.push(GridChange::Reset { grid });
         }
     }
 
@@ -395,14 +441,8 @@ impl EditorState {
         grid
     }
 
-    pub fn mark_all_dirty(&mut self) {
-        self.grids.values_mut().for_each(Grid::mark_all_dirty);
-    }
-
-    pub fn clear_dirty(&mut self) {
-        for grid in self.grids.values_mut() {
-            grid.rows.iter_mut().for_each(|r| r.dirty = false);
-        }
+    fn touch_all(&mut self) {
+        self.grids.values_mut().for_each(Grid::touch_all);
     }
 }
 
@@ -440,8 +480,7 @@ mod tests {
         }];
         batch.extend(rows.iter().enumerate().map(|(i, r)| line(i as u64, 0, r)));
         batch.push(RedrawEvent::Flush);
-        assert!(s.apply(&batch));
-        s.clear_dirty();
+        assert!(s.apply(&batch).is_some());
         s
     }
 
@@ -450,17 +489,20 @@ mod tests {
         (0..g.height()).map(|r| g.row_text(r, &s.text)).collect()
     }
 
-    fn dirty(s: &EditorState) -> Vec<bool> {
-        s.grids[&1].rows.iter().map(|r| r.dirty).collect()
+    // Which rows of grid 1 changed since `since`, from `current_rev`.
+    fn dirty(s: &EditorState, since: u64) -> Vec<bool> {
+        s.grids[&1].rows.iter().map(|r| r.rev >= since).collect()
     }
 
     fn goto(row: u64, col: u64) -> RedrawEvent {
         RedrawEvent::GridCursorGoto { grid: 1, row, col }
     }
 
-    fn typed(s: &mut EditorState) -> Vec<(usize, usize)> {
-        s.changes
-            .drain(..)
+    fn typed(flushed: Option<Flushed>) -> Vec<(usize, usize)> {
+        flushed
+            .expect("a flush")
+            .changes
+            .into_iter()
             .filter_map(|c| match c {
                 GridChange::Typed { start, end, .. } => Some((start, end)),
                 _ => None,
@@ -472,16 +514,17 @@ mod tests {
     fn typed_text_is_what_the_cursor_passed_over() {
         let mut s = state(10, &["foo(bar)  "]);
         s.apply(&[goto(0, 4), RedrawEvent::Flush]);
-        s.changes.clear();
-        s.apply(&[line(0, 4, "xbar)"), goto(0, 5), RedrawEvent::Flush]);
-        assert_eq!(typed(&mut s), [(4, 5)]);
-        s.apply(&[line(0, 5, "yzw"), goto(0, 8), RedrawEvent::Flush]);
-        assert_eq!(typed(&mut s), [(5, 8)]);
+        let flushed = s.apply(&[line(0, 4, "xbar)"), goto(0, 5), RedrawEvent::Flush]);
+        assert_eq!(typed(flushed), [(4, 5)]);
+        let flushed = s.apply(&[line(0, 5, "yzw"), goto(0, 8), RedrawEvent::Flush]);
+        assert_eq!(typed(flushed), [(5, 8)]);
     }
 
-    fn slides(s: &mut EditorState) -> Vec<(usize, usize, i64)> {
-        s.changes
-            .drain(..)
+    fn slides(flushed: Option<Flushed>) -> Vec<(usize, usize, i64)> {
+        flushed
+            .expect("a flush")
+            .changes
+            .into_iter()
             .filter_map(|c| match c {
                 GridChange::Slide {
                     start, end, shift, ..
@@ -495,44 +538,83 @@ mod tests {
     fn text_right_of_the_cursor_slides() {
         let mut s = state(10, &["foo(bar)  "]);
         s.apply(&[goto(0, 4), RedrawEvent::Flush]);
-        s.changes.clear();
-        s.apply(&[line(0, 4, "xbar)"), goto(0, 5), RedrawEvent::Flush]);
-        assert_eq!(slides(&mut s), [(5, 9, 1)]);
-        s.apply(&[line(0, 4, "bar) "), goto(0, 4), RedrawEvent::Flush]);
-        assert_eq!(slides(&mut s), [(4, 8, -1)]);
+        let flushed = s.apply(&[line(0, 4, "xbar)"), goto(0, 5), RedrawEvent::Flush]);
+        assert_eq!(slides(flushed), [(5, 9, 1)]);
+        let flushed = s.apply(&[line(0, 4, "bar) "), goto(0, 4), RedrawEvent::Flush]);
+        assert_eq!(slides(flushed), [(4, 8, -1)]);
         s.apply(&[goto(0, 8), RedrawEvent::Flush]);
-        s.apply(&[line(0, 8, "z"), goto(0, 9), RedrawEvent::Flush]);
-        assert_eq!(slides(&mut s), []);
+        let flushed = s.apply(&[line(0, 8, "z"), goto(0, 9), RedrawEvent::Flush]);
+        assert_eq!(slides(flushed), []);
     }
 
     #[test]
-    fn terminal_mode_follows_mode_change() {
+    fn a_flush_hands_out_what_came_before_it_once() {
+        let mut s = state(4, &["    "]);
+        assert_eq!(s.apply(&[RedrawEvent::SetTitle("a".into())]), None);
+        let flushed = s.apply(&[RedrawEvent::Bell, RedrawEvent::Flush]).unwrap();
+        assert_eq!(flushed.title.as_deref(), Some("a"));
+        assert!(flushed.bell);
+        assert_eq!(s.apply(&[RedrawEvent::Flush]), Some(Flushed::default()));
+    }
+
+    #[test]
+    fn preedit_cells_and_caret() {
+        let mut text = TextInterner::default();
+        assert_eq!(Preedit::new(String::new(), Some(0), &mut text), None);
+        let p = Preedit::new("a界b".into(), Some(4), &mut text).unwrap();
+        assert_eq!(p.cells.len(), 4);
+        assert_eq!(p.cells[2].text, CellText::EMPTY);
+        assert_eq!(p.caret_col, Some(3));
+        let end = Preedit::new("ab".into(), Some(2), &mut text).unwrap();
+        assert_eq!(end.caret_col, Some(2));
+    }
+
+    #[test]
+    fn mode_follows_mode_change() {
         let mut s = state(4, &["    "]);
         let mode = |name: &str| RedrawEvent::ModeChange {
-            name: name.into(),
+            mode: Mode::parse(name),
             mode_idx: 0,
         };
         s.apply(&[mode("terminal")]);
-        assert!(s.terminal_mode);
+        assert_eq!(s.mode, Mode::Terminal);
         s.apply(&[mode("normal")]);
-        assert!(!s.terminal_mode);
+        assert_eq!(s.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn modes_that_take_text() {
+        for name in [
+            "insert",
+            "replace",
+            "terminal",
+            "cmdline_normal",
+            "cmdline_insert",
+            "cmdline_replace",
+        ] {
+            assert!(Mode::parse(name).takes_text(), "{name}");
+        }
+        for name in ["normal", "visual", "operator", "cmdline_hover", "more"] {
+            assert!(!Mode::parse(name).takes_text(), "{name}");
+        }
+        assert_eq!(Mode::parse("more"), Mode::Other("more".into()));
     }
 
     #[test]
     fn moves_without_new_text_are_not_typing() {
         let mut s = state(10, &["foo bar   "]);
         s.apply(&[goto(0, 0), RedrawEvent::Flush]);
-        s.apply(&[line(0, 0, "foo bar"), goto(0, 4), RedrawEvent::Flush]);
-        assert_eq!(typed(&mut s), []);
-        s.apply(&[line(0, 0, "fooxbar"), goto(0, 2), RedrawEvent::Flush]);
-        assert_eq!(typed(&mut s), []);
-        s.apply(&[goto(0, 6), RedrawEvent::Flush]);
-        assert_eq!(typed(&mut s), []);
+        let flushed = s.apply(&[line(0, 0, "foo bar"), goto(0, 4), RedrawEvent::Flush]);
+        assert_eq!(typed(flushed), []);
+        let flushed = s.apply(&[line(0, 0, "fooxbar"), goto(0, 2), RedrawEvent::Flush]);
+        assert_eq!(typed(flushed), []);
+        assert_eq!(typed(s.apply(&[goto(0, 6), RedrawEvent::Flush])), []);
     }
 
     #[test]
     fn grid_line_repeat_hl_and_wide_chars() {
         let mut s = state(8, &["        "]);
+        let since = current_rev();
         s.apply(&[RedrawEvent::GridLine {
             grid: 1,
             row: 0,
@@ -551,7 +633,7 @@ mod tests {
             [0, 7, 7, 7, 2, 2, 0, 0]
         );
         assert_eq!(cells[5].text, CellText::EMPTY);
-        assert_eq!(dirty(&s), [true]);
+        assert_eq!(dirty(&s, since), [true]);
     }
 
     #[test]
@@ -572,6 +654,7 @@ mod tests {
     fn full_width_scroll_rotates_rows() {
         let mut s = state(3, &["aaa", "bbb", "ccc", "ddd"]);
         let ids: Vec<u64> = s.grids[&1].rows.iter().map(|r| r.id).collect();
+        let since = current_rev();
         s.apply(&[RedrawEvent::GridScroll {
             grid: 1,
             top: 0,
@@ -583,7 +666,7 @@ mod tests {
         assert_eq!(&texts(&s)[..2], ["bbb", "ccc"]);
         assert_eq!(texts(&s)[3], "ddd");
         assert_eq!(s.grids[&1].rows[0].id, ids[1]);
-        assert_eq!(dirty(&s), [false, false, true, false]);
+        assert_eq!(dirty(&s, since), [false, false, true, false]);
 
         s.apply(&[RedrawEvent::GridScroll {
             grid: 1,
@@ -594,7 +677,7 @@ mod tests {
             rows: -2,
         }]);
         assert_eq!(texts(&s)[3], "ccc");
-        assert_eq!(dirty(&s), [false, true, true, false]);
+        assert_eq!(dirty(&s, since), [false, true, true, false]);
     }
 
     #[test]
@@ -639,7 +722,7 @@ mod tests {
         assert_eq!(texts(&s), ["  "]);
         s.apply(&[RedrawEvent::GridDestroy { grid: 1 }]);
         assert!(s.grids.is_empty());
-        assert!(s.apply(&[line(0, 0, "x"), RedrawEvent::Flush]));
+        assert!(s.apply(&[line(0, 0, "x"), RedrawEvent::Flush]).is_some());
     }
 
     #[test]
@@ -661,15 +744,17 @@ mod tests {
                 view: Default::default(),
             },
         ]);
-        s.apply(&[
+        let flushed = s.apply(&[
             scroll,
             RedrawEvent::WinViewport {
                 grid: 2,
                 scroll_delta: 1,
                 view: Default::default(),
             },
+            RedrawEvent::Flush,
         ]);
-        let animated: Vec<bool> = s
+        let animated: Vec<bool> = flushed
+            .expect("a flush")
             .changes
             .iter()
             .filter_map(|c| match c {
@@ -732,23 +817,24 @@ mod tests {
     #[test]
     fn hl_redefinition_and_default_colors_dirty_everything() {
         let mut s = state(2, &["ab", "cd"]);
+        let since = current_rev();
         s.apply(&[RedrawEvent::HlAttrDefine {
             id: 5,
             attr: Default::default(),
         }]);
-        assert_eq!(dirty(&s), [false, false]);
+        assert_eq!(dirty(&s, since), [false, false]);
         s.apply(&[RedrawEvent::HlAttrDefine {
             id: 5,
             attr: Default::default(),
         }]);
-        assert_eq!(dirty(&s), [true, true]);
-        s.clear_dirty();
+        assert_eq!(dirty(&s, since), [true, true]);
+        let since = current_rev();
         s.apply(&[RedrawEvent::DefaultColorsSet {
             fg: 1,
             bg: 2,
             sp: 3,
         }]);
-        assert_eq!(dirty(&s), [true, true]);
+        assert_eq!(dirty(&s, since), [true, true]);
         assert_eq!(s.hl.defaults().bg, 2);
     }
 }

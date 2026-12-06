@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use rmpv::Value;
@@ -59,6 +60,37 @@ pub fn parse_notification(args: Vec<Value>) -> Option<MarksEvent> {
             Some(MarksEvent::Window(win, marks))
         }
         _ => None,
+    }
+}
+
+// The marks of each window's scrollbar, and the colour of each kind of mark.
+#[derive(Debug, Default)]
+pub struct Marks {
+    by_win: HashMap<u64, Vec<(u32, u8)>>,
+    colors: Vec<u32>,
+}
+
+impl Marks {
+    // `open`: the windows that are still open, so that closed ones' marks go.
+    pub fn apply(&mut self, event: MarksEvent, open: impl IntoIterator<Item = u64>) {
+        match event {
+            MarksEvent::Colors(colors) => self.colors = colors,
+            MarksEvent::Window(win, marks) => {
+                let open: HashSet<u64> = open.into_iter().collect();
+                self.by_win.retain(|w, _| open.contains(w));
+                self.by_win.insert(win, marks);
+            }
+        }
+    }
+
+    // Window `win`'s marks: the line and the 1-based kind of each.
+    pub fn of(&self, win: u64) -> &[(u32, u8)] {
+        self.by_win.get(&win).map_or(&[][..], Vec::as_slice)
+    }
+
+    // The colour of marks of the 1-based `kind`.
+    pub fn color(&self, kind: u8) -> Option<u32> {
+        self.colors.get((kind as usize).checked_sub(1)?).copied()
     }
 }
 
@@ -127,6 +159,20 @@ mod tests {
         let (y, h) = thumb(&view(9990, 10000, 10000), 200.0, 20.0);
         assert_eq!((y + h, h), (200.0, 20.0));
         assert!(!scrollable(&view(0, 30, 30)));
+    }
+
+    #[test]
+    fn marks_of_closed_windows_go() {
+        let mut marks = Marks::default();
+        marks.apply(MarksEvent::Window(1000, vec![(3, 1)]), [1000]);
+        marks.apply(MarksEvent::Window(1001, vec![(5, 2)]), [1000, 1001]);
+        assert_eq!(marks.of(1000), [(3, 1)]);
+        marks.apply(MarksEvent::Window(1001, vec![]), [1001]);
+        assert_eq!(marks.of(1000), []);
+        marks.apply(MarksEvent::Colors(vec![0xff0000]), []);
+        assert_eq!(marks.color(1), Some(0xff0000));
+        assert_eq!(marks.color(0), None);
+        assert_eq!(marks.color(2), None);
     }
 
     #[test]
