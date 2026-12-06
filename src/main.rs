@@ -4,6 +4,7 @@ mod app;
 mod appearance;
 mod clipboard;
 mod config;
+mod desktop;
 mod distros;
 mod editor;
 mod geometry;

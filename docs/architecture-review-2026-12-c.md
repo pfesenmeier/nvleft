@@ -7,8 +7,8 @@ A third survey, made at `d6a8852`, after the [data modeling audit](data-modeling
 | # | Candidate | Strength | Status |
 |---|---|---|---|
 | 8 | Bug: a full atlas crashes the renderer (from the second review) | — | not started, still present |
-| 14 | Bug: preview links don't open on macOS, and ignore `--hidden` | — | not started |
-| 15 | Desktop side effects behind one port, with a quiet adapter for `--hidden` | Strong (top pick) | not started |
+| 14 | Bug: preview links don't open on macOS, and ignore `--hidden` | — | done |
+| 15 | Desktop side effects behind one port, with a quiet adapter for `--hidden` | Strong (top pick) | done |
 | 16 | The server's file system as one session value | Worth doing | not started |
 | 17 | The renderer's cache keys as values | Worth exploring (do with 5) | not started |
 | 18 | Which server an event or command belongs to | Speculative | not started |
@@ -106,6 +106,16 @@ The real and quiet adapters already exist in practice, spread over the `if`s, so
 - a preview link and a grid link both arrive at `open_url` (bug 14)
 
 **Cost:** about 60 lines moved, one trait, one `Box`. By the deletion test it is deep enough: deleting `Desktop` puts 10 checks back into 8 call sites.
+
+**Outcome:** bug 14 was fixed first, on its own (`preview::open_url` deleted; a preview link goes through the grid's code). Then `src/desktop.rs` took every effect outside the window:
+
+- `Desktop` has `open_url`, `set_badge`, `request_attention`, `note_recent`, `forget_recent`, `spawn_window`, `saved_place` and `save_place`. Reading `window.toml` joined the list, because "no window.toml" covers loading it too, and the jump list's answer (`JumpListRemoved`) became `forget_recent`, because the recent-items list is now held by the adapter instead of `App`.
+- `Real` holds today's code: `links::open_url` moved into it (one `open_url`, which now reaps the opener on macOS and Linux as the preview's did), and so did the recent-items bookkeeping from the `Recent` arm. The per-OS calls still go through `platform`.
+- `Quiet` logs and does nothing. `desktop::new(hidden, proxy)` picks the adapter once, in `App::new`.
+- `App` lost `recent` and every `config.hidden` check around an effect: `follow`, `on_badge`, `attention`, the `Recent` and `Spawn` arms, `exiting`, and the `WindowState::load` filter in `init`. `MenuAction::NewWindow` now goes through the port too. What still reads `hidden` is about the window: `with_active`, showing it (`init`, `show_when_ready`), `platform::window_attributes`, `window_created` (the menu bar), `configure_event_loop` (the snapshot hook) and `macos::detach`.
+- The attention rule is `desktop::errors_want_attention(before, now, focused)`, tested in `desktop::tests`.
+
+Not done: a recording adapter. The tests the candidate listed for it (a preview link and a grid link both reach `open_url`) need `App` without a window, which nothing provides yet. Both call sites call the same method, and there is one `open_url`, so bug 14 can't come back in the same form.
 
 ## 16. The server's file system as one session value (Worth doing)
 
