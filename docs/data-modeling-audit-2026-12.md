@@ -6,6 +6,28 @@ the domain, values passed between pure functions and effectful shells) versus
 at `4c74873`. It complements the two architecture reviews in this folder and
 links to their candidates where they overlap instead of repeating them.
 
+## Status
+
+All eight findings are done on `claude/clever-wright-692pph`, one commit
+per group:
+
+| Finding | Done as |
+|---|---|
+| 3 | `Mode` enum parsed in `nvim/redraw.rs`; `takes_text` is a method on it. |
+| 2 | `EditorState::apply` returns `Option<Flushed>`; rows carry a revision instead of a dirty flag; `Overlays` holds preedit (shaped into cells where it is set), multicursors and `scrollbar::Marks`; the renderer reads a `Scene` and never writes editor state. |
+| 1, 4, 6, 7 | `App` is grouped into `Session` (replaced whole on `:restart`/`:connect`), `Shown`, `Os`, `Reveal` and `Pacing`. Every "last value sent" cache is a `Synced<T>`, and `reconcile()` derives font → geometry → grid/cell size → preview look → title bar → IME in one order. The renderer reads the scrollbar highlight from `Pointer` through the `Scene`. |
+| 5 | `Renderer` fields grouped into `Style` (`From<&Config>`), `Motion` (with `stop()`) and `Drawn` (with `clear()`); `animating` is set from one expression per frame. |
+| 8 | `GridSize`, `CellSize` and `Rect` in `geometry.rs`, used across module boundaries. |
+
+Decisions made along the way:
+
+- `ImageStore` and `Pane` stay outside `Session`: they own worker threads
+  and have their own `reset`, which the reattach handler still calls.
+- Pointer visibility went into `Shown`, not `Pointer`: it is the window's
+  state, and it must survive a session change.
+- The preview's open/closed flag stays mirrored from Lua, which is the
+  source of truth.
+
 ## Verdict
 
 The edges of the system are modeled well; the middle is not.
