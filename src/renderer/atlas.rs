@@ -34,6 +34,7 @@ pub struct Atlas {
     cursor_x: u32,
     cursor_y: u32,
     shelf_height: u32,
+    epoch: u64,
 }
 
 impl Atlas {
@@ -62,10 +63,18 @@ impl Atlas {
             cursor_x: 0,
             cursor_y: 0,
             shelf_height: 0,
+            epoch: 0,
         }
     }
 
+    // Moves on each `clear`: anything built from the atlas before was built
+    // from where glyphs used to be.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn clear(&mut self) {
+        self.epoch += 1;
         self.glyphs.clear();
         self.drawn.clear();
         self.images.clear();
