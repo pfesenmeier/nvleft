@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clipboard::Clip;
 use crate::config::Config;
-use crate::editor::{EditorState, MAIN_GRID};
+use crate::editor::{EditorState, GridChange, MAIN_GRID, Overlays, Preedit};
 use crate::geometry::Geometry;
 use crate::images::{Done, ImageStore};
 use crate::input::{self, Mods};
@@ -65,7 +65,12 @@ pub struct App {
     renderer: Option<Renderer>,
     error: Option<anyhow::Error>,
     state: EditorState,
+    overlays: Overlays,
+    // Grid changes flushed since the last frame was drawn.
+    unrendered: Vec<GridChange>,
     flushes: u64,
+    // The row revision the debug log last dumped changed rows up to.
+    dumped_rev: u64,
     fonts: Option<JoinHandle<FontSystem>>,
     nvim: UnboundedSender<NvimCommand>,
     requested_grid: Option<(u64, u64)>,
@@ -165,7 +170,10 @@ impl App {
             renderer: None,
             error: None,
             state: EditorState::default(),
+            overlays: Overlays::default(),
+            unrendered: Vec::new(),
             flushes: 0,
+            dumped_rev: 0,
             fonts: Some(fonts),
             nvim,
             requested_grid: None,
@@ -521,20 +529,14 @@ impl App {
                 }
             }
             NvimEvent::MultiCursors(cells) => {
-                self.state.mcursors = cells;
+                self.overlays.mcursors = cells;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
             NvimEvent::Marks(event) => {
-                match event {
-                    crate::scrollbar::MarksEvent::Colors(colors) => self.state.mark_colors = colors,
-                    crate::scrollbar::MarksEvent::Window(win, marks) => {
-                        let open: Vec<u64> = self.state.viewports.values().map(|v| v.win).collect();
-                        self.state.marks.retain(|w, _| open.contains(w));
-                        self.state.marks.insert(win, marks);
-                    }
-                }
+                let open = self.state.viewports.values().map(|v| v.win);
+                self.overlays.marks.apply(event, open);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -630,7 +632,7 @@ impl App {
             window.set_ime_allowed(wanted);
             self.ime_area = None;
         }
-        if !wanted && self.state.preedit.take().is_some() {
+        if !wanted && self.overlays.preedit.take().is_some() {
             self.request_redraw();
         }
     }
@@ -638,17 +640,15 @@ impl App {
     fn on_ime(&mut self, ime: Ime) {
         match ime {
             Ime::Preedit(text, caret) => {
-                let preedit = (!text.is_empty()).then(|| crate::editor::Preedit {
-                    caret: caret.map(|(start, _)| start),
-                    text,
-                });
-                if preedit != self.state.preedit {
-                    self.state.preedit = preedit;
+                let caret = caret.map(|(start, _)| start);
+                let preedit = Preedit::new(text, caret, &mut self.state.text);
+                if preedit != self.overlays.preedit {
+                    self.overlays.preedit = preedit;
                     self.request_redraw();
                 }
             }
             Ime::Commit(text) => {
-                self.state.preedit = None;
+                self.overlays.preedit = None;
                 if !text.is_empty() {
                     let keys = input::escape_text(&text);
                     if let Some(latency) = &mut self.latency {
@@ -662,7 +662,7 @@ impl App {
             }
             Ime::Enabled => {}
             Ime::Disabled => {
-                if self.state.preedit.take().is_some() {
+                if self.overlays.preedit.take().is_some() {
                     self.request_redraw();
                 }
             }
@@ -882,36 +882,39 @@ impl App {
     fn on_redraw(&mut self, batch: Vec<RedrawEvent>) {
         self.key_sent = None;
         self.log_batch(&batch);
-        let applied = self.state.apply(&batch);
+        let flushed = self.state.apply(&batch);
         self.update_ime();
-        if batch.iter().any(|e| matches!(e, RedrawEvent::Bell)) {
+        self.update_titlebar();
+        let Some(flushed) = flushed else {
+            return;
+        };
+        if flushed.bell {
             self.attention();
         }
-        self.update_titlebar();
-        if !applied {
-            return;
-        }
         if log::log_enabled!(log::Level::Debug) {
-            self.dump_dirty_rows();
+            self.dump_changed_rows();
         }
+        self.unrendered.extend(flushed.changes);
         self.refresh_font();
         self.sync_cell_size();
         self.refresh_preview();
         if let Some(window) = &self.window {
-            if let Some(title) = self.state.title.take() {
+            if let Some(title) = flushed.title {
                 window.set_title(if title.is_empty() { "nvright" } else { &title });
             }
             window.request_redraw();
         }
     }
 
-    fn dump_dirty_rows(&self) {
+    // Logs the rows that changed since the last time this ran.
+    fn dump_changed_rows(&mut self) {
+        let since = std::mem::replace(&mut self.dumped_rev, crate::editor::current_rev());
         let mut ids: Vec<_> = self.state.grids.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
             let grid = &self.state.grids[&id];
             for (r, row) in grid.rows.iter().enumerate() {
-                if row.dirty {
+                if row.rev >= since {
                     log::debug!("g{id} {r:3}│{}│", grid.row_text(r, &self.state.text));
                 }
             }
@@ -1117,7 +1120,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 // Keys the input method is composing with are its own.
-                if self.state.preedit.is_some() {
+                if self.overlays.preedit.is_some() {
                     return;
                 }
                 if self.shortcut(key) {
@@ -1225,7 +1228,13 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => {
                 let duration = Duration::from_millis(self.config.scroll_animation_ms);
                 let scrolling = self.pane.tick(Instant::now(), duration);
-                let result = renderer.render(&mut self.state, &self.images, self.pane.paint());
+                let result = renderer.render(crate::renderer::Scene {
+                    editor: &self.state,
+                    overlays: &self.overlays,
+                    changes: std::mem::take(&mut self.unrendered),
+                    images: &self.images,
+                    pane: self.pane.paint(),
+                });
                 self.animating = renderer.animating() || scrolling;
                 self.images.end_frame();
                 let busy = self.animating || self.hidden_since.is_some();
@@ -1281,6 +1290,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::NvimReattached => {
                 log::info!("attached to the new server");
                 self.state = EditorState::default();
+                self.overlays = Overlays::default();
+                self.unrendered.clear();
                 self.images.reset();
                 self.cell_sent = None;
                 if let Some(renderer) = &mut self.renderer {

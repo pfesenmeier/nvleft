@@ -18,7 +18,7 @@ use cosmic_text::FontSystem;
 use winit::window::Window;
 
 use crate::config::Config;
-use crate::editor::{Cell, CellText, EditorState, GridChange, Layer, MAIN_GRID, Row};
+use crate::editor::{CellText, EditorState, GridChange, Layer, MAIN_GRID, Overlays, Row};
 use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
 use crate::nvim::redraw::CursorShape;
@@ -36,6 +36,25 @@ use pipeline::{
 };
 
 type Placed = (GridId, i64, i64);
+
+// Everything a frame shows, apart from what the renderer keeps itself.
+pub struct Scene<'a> {
+    pub editor: &'a EditorState,
+    pub overlays: &'a Overlays,
+    // What changed in the grids since the last frame, to animate.
+    pub changes: Vec<GridChange>,
+    pub images: &'a ImageStore,
+    pub pane: Option<Paint<'a>>,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    // The frame that last drew the row.
+    used: u64,
+    // The row's revision when it was built.
+    rev: u64,
+    instances: Arc<RowInstances>,
+}
 use raster::Rasterizer;
 
 pub struct Renderer {
@@ -47,7 +66,8 @@ pub struct Renderer {
     atlas: Atlas,
     pipeline: CellPipeline,
     builder: RowBuilder,
-    rows: HashMap<u64, (u64, Arc<RowInstances>)>,
+    // Drawn rows by row id.
+    rows: HashMap<u64, CachedRow>,
     // The image store's revision the cached rows were built at.
     images_seen: u64,
     frame: u64,
@@ -308,8 +328,8 @@ impl Renderer {
         self.scrolling.clear();
     }
 
-    fn process_changes(&mut self, state: &mut EditorState, now: Instant) {
-        for change in state.changes.drain(..) {
+    fn process_changes(&mut self, changes: Vec<GridChange>, now: Instant) {
+        for change in changes {
             match change {
                 GridChange::Scroll {
                     grid,
@@ -380,15 +400,18 @@ impl Renderer {
         }
     }
 
-    pub fn render(
-        &mut self,
-        state: &mut EditorState,
-        images: &ImageStore,
-        pane: Option<Paint>,
-    ) -> Result<Option<FrameTimings>> {
+    pub fn render(&mut self, scene: Scene) -> Result<Option<FrameTimings>> {
+        let Scene {
+            editor: state,
+            overlays,
+            changes,
+            images,
+            pane,
+        } = scene;
         let start = Instant::now();
+        // Without a frame the changes are dropped: there is nothing on the
+        // screen to animate them from.
         let Frame::Ready(frame) = self.gpu.acquire()? else {
-            state.changes.clear();
             self.scrolling.clear();
             self.fades.clear();
             self.slides.clear();
@@ -410,7 +433,7 @@ impl Renderer {
             self.rows.clear();
             self.atlas.drop_dead_images();
         }
-        self.process_changes(state, acquired);
+        self.process_changes(changes, acquired);
         if !state.grids.is_empty() {
             self.background = state.hl.defaults().bg;
         }
@@ -441,13 +464,13 @@ impl Renderer {
         let slide = self.text_slide;
         self.slides
             .retain(|s| acquired.saturating_duration_since(s.since) < slide);
-        let cursor_moving = self.assemble(&order, state, acquired);
+        let cursor_moving = self.assemble(&order, state, overlays, acquired);
         let ui_start = self.instances.len() as u32;
         self.instances.extend_from_slice(&self.ui_images);
         self.instances.extend_from_slice(&self.mcursors);
         self.ui_range = ui_start..self.instances.len() as u32;
         self.assemble_preview(pane.as_ref().map(|p| p.rect));
-        if self.assemble_preedit(state, images) {
+        if self.assemble_preedit(state, overlays, images) {
             self.cursor_quad = None;
             self.cursor_text = 0..0;
         }
@@ -463,12 +486,11 @@ impl Renderer {
                 state.grids[&id]
                     .rows
                     .iter()
-                    .map(|row| rows[&row.id].1.clone()),
+                    .map(|row| rows[&row.id].instances.clone()),
             );
         }
         let frame_id = self.frame;
-        self.rows.retain(|_, (used, _)| *used == frame_id);
-        state.clear_dirty();
+        self.rows.retain(|_, row| row.used == frame_id);
 
         let screen = [
             self.gpu.surface_config.width as f32,
@@ -600,41 +622,23 @@ impl Renderer {
 
     // Draws the text an input method is composing over the cursor, underlined,
     // with a bar at its caret. Returns whether there was any.
-    fn assemble_preedit(&mut self, state: &mut EditorState, images: &ImageStore) -> bool {
-        use unicode_segmentation::UnicodeSegmentation;
-        use unicode_width::UnicodeWidthStr;
-
-        let Some(preedit) = state.preedit.clone().filter(|p| !p.text.is_empty()) else {
+    fn assemble_preedit(
+        &mut self,
+        state: &EditorState,
+        overlays: &Overlays,
+        images: &ImageStore,
+    ) -> bool {
+        let Some(preedit) = &overlays.preedit else {
             return false;
         };
         let Some([x, y, _, _]) = self.cursor_cell else {
             return false;
         };
-        let mut cells = Vec::new();
-        let mut caret_col = None;
-        for (byte, grapheme) in preedit.text.grapheme_indices(true) {
-            if preedit.caret == Some(byte) {
-                caret_col = Some(cells.len());
-            }
-            cells.push(Cell {
-                text: state.text.intern(grapheme),
-                hl: 0,
-            });
-            if grapheme.width() > 1 {
-                cells.push(Cell {
-                    text: CellText::EMPTY,
-                    hl: 0,
-                });
-            }
-        }
-        if preedit.caret == Some(preedit.text.len()) {
-            caret_col = Some(cells.len());
-        }
-        let width = cells.len();
+        let (width, caret_col) = (preedit.cells.len(), preedit.caret_col);
         let row = Row {
             id: u64::MAX,
-            cells,
-            dirty: true,
+            cells: preedit.cells.clone(),
+            rev: 0,
         };
         let ctx = RowContext {
             hl: &state.hl,
@@ -886,25 +890,34 @@ impl Renderer {
                 images,
             };
             for row in &state.grids[&id].rows {
-                let (used, instances) = self.rows.entry(row.id).or_default();
-                let cached = *used != 0;
-                *used = self.frame;
-                if row.dirty || !cached || instances.default_bg != ctx.paint_default_bg {
+                let cached = self.rows.entry(row.id).or_default();
+                let fresh = cached.used != 0
+                    && cached.rev == row.rev
+                    && cached.instances.default_bg == ctx.paint_default_bg;
+                cached.used = self.frame;
+                if !fresh {
                     self.builder.build(
                         row,
                         &ctx,
                         &mut self.fonts,
                         &mut self.raster,
                         &mut self.atlas,
-                        Arc::make_mut(instances),
+                        Arc::make_mut(&mut cached.instances),
                     )?;
+                    cached.rev = row.rev;
                 }
             }
         }
         Ok(())
     }
 
-    fn assemble(&mut self, order: &[Placed], state: &EditorState, now: Instant) -> bool {
+    fn assemble(
+        &mut self,
+        order: &[Placed],
+        state: &EditorState,
+        overlays: &Overlays,
+        now: Instant,
+    ) -> bool {
         let m = self.fonts.metrics;
         self.floats_moving = false;
         self.open_floats(order, state, now);
@@ -1007,7 +1020,11 @@ impl Renderer {
                 grid.width() as f32 * m.width,
                 grid.height() as f32 * m.height,
             );
-            let rows: Vec<&RowInstances> = grid.rows.iter().map(|r| &*self.rows[&r.id].1).collect();
+            let rows: Vec<&RowInstances> = grid
+                .rows
+                .iter()
+                .map(|r| &*self.rows[&r.id].instances)
+                .collect();
             if let Some(group) = shadow_groups.iter().find(|g| g[0].0 == id) {
                 let blur = self.shadow_blur();
                 let color = pack_rgba(0x000000, shadow_alpha(self.background));
@@ -1189,6 +1206,7 @@ impl Renderer {
                     id,
                     [ox, oy, gw, gh],
                     state,
+                    &overlays.marks,
                     now,
                 );
             }
@@ -1251,7 +1269,7 @@ impl Renderer {
         );
         let (corners, settled) = self.cursor.update(now);
         self.cursor_quad = Some((corners.map(|[cx, cy]| [cx, cy + dy]), bg));
-        for &(r, c) in &state.mcursors {
+        for &(r, c) in &overlays.mcursors {
             let (x, y) = ((c as f32 - 1.0) * m.width, (r as f32 - 1.0) * m.height);
             match mode.cursor_shape {
                 CursorShape::Vertical => {
@@ -1489,6 +1507,7 @@ fn push_scrollbar(
     id: GridId,
     [x, y, w, h]: [f32; 4],
     state: &EditorState,
+    all_marks: &crate::scrollbar::Marks,
     now: Instant,
 ) {
     use crate::scrollbar::{Bar, mark_y, scrollable, thumb};
@@ -1496,7 +1515,7 @@ fn push_scrollbar(
     let Some(view) = state.viewports.get(&id).copied() else {
         return;
     };
-    let marks = state.marks.get(&view.win).map_or(&[][..], Vec::as_slice);
+    let marks = all_marks.of(view.win);
     let digest = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1555,7 +1574,7 @@ fn push_scrollbar(
     }
     let mh = (bw / 2.0).round().max(2.0);
     for &(line, kind) in marks {
-        let Some(&rgb) = state.mark_colors.get(kind as usize - 1) else {
+        let Some(rgb) = all_marks.color(kind) else {
             continue;
         };
         let my = y + 2.0 + mark_y(line, view.lines, h - 4.0 - mh);
