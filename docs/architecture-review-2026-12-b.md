@@ -12,11 +12,13 @@ Numbering continues from the first review, so "candidate 5" still means the fram
 | 9 | One preview pane module | Strong (top pick) | done |
 | 10 | Window geometry as a value | Worth exploring (do with 9) | done |
 | 5 | Frame plan separate from GPU submission (from the first review) | Strong (was: worth exploring) | not started |
-| 11 | Frame pacing as a pure policy | Worth exploring | not started |
+| 11 | Frame pacing as a pure policy | Worth exploring | partly done by the audit (`pacing.rs`, `reveal.rs`) |
 | 12 | Typed calls into nvim | Worth exploring | not started |
-| 13 | GUI overlays out of `EditorState` | Speculative | not started |
+| 13 | GUI overlays out of `EditorState` | Speculative | done by the audit (`editor::Overlays`) |
 
 Update this table as candidates are taken, rejected or done.
+
+A [third review](architecture-review-2026-12-c.md) at `d6a8852` continues this one: candidates 14–18.
 
 ## What changed since the first review
 
