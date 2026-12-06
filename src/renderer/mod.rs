@@ -73,46 +73,124 @@ pub struct Renderer {
     // The image store's revision the cached rows were built at.
     images_seen: u64,
     frame: u64,
-    instances: Vec<Instance>,
-    segments: Vec<Segment>,
+    drawn: Drawn,
+    style: Style,
+    motion: Motion,
     background: u32,
     opacity: f32,
     snapshot: Option<std::path::PathBuf>,
     bars: HashMap<GridId, crate::scrollbar::Bar>,
     record: Option<crate::snapshot::Recorder>,
-    cursor: CursorAnimation,
-    cursor_duration: Duration,
-    cursor_trail: f32,
-    cursor_in_terminal: bool,
     cursor_pipeline: CursorPipeline,
-    cursor_quad: Option<([[f32; 2]; 4], u32)>,
-    cursor_text: std::ops::Range<u32>,
     ui_images: Vec<Instance>,
-    mcursors: Vec<Instance>,
-    ui_range: std::ops::Range<u32>,
-    // Input method text over the cursor, and the cursor cell it starts at (x, y, w, h).
-    preedit_range: std::ops::Range<u32>,
-    cursor_cell: Option<[f32; 4]>,
-    scrolling: HashMap<GridId, Scrolling>,
-    scroll_duration: Duration,
+    // Whether the last frame left an animation running.
     animating: bool,
-    floating_shadow: bool,
-    backdrop: f32,
-    backdrop_since: Option<Instant>,
     last_present: Option<Instant>,
-    text_fade: Duration,
-    float_animation: Duration,
-    float_since: HashMap<GridId, Instant>,
-    float_group: Option<Instant>,
-    floats_moving: bool,
-    fades: Vec<TextFade>,
-    text_slide: Duration,
-    slides: Vec<TextSlide>,
     atlas_epoch: u64,
     preview: PreviewPaint,
     images: ImagePipeline,
     wallpaper: Option<Wallpaper>,
+}
+
+// How the renderer draws, from the options. Rebuilt whole when one changes.
+#[derive(Debug, Clone, Copy)]
+struct Style {
+    cursor: Duration,
+    cursor_trail: f32,
+    scroll: Duration,
+    text_fade: Duration,
+    float_animation: Duration,
+    text_slide: Duration,
+    floating_shadow: bool,
+    backdrop: f32,
     wallpaper_opacity: f32,
+}
+
+impl From<&Config> for Style {
+    fn from(config: &Config) -> Self {
+        let ms = Duration::from_millis;
+        Self {
+            cursor: ms(config.cursor_animation_ms),
+            cursor_trail: config.cursor_trail,
+            scroll: ms(config.scroll_animation_ms),
+            text_fade: ms(config.text_fade_ms),
+            float_animation: ms(config.float_animation_ms),
+            text_slide: ms(config.text_slide_ms),
+            floating_shadow: config.floating_shadow,
+            backdrop: config.backdrop,
+            wallpaper_opacity: config.background_image_opacity,
+        }
+    }
+}
+
+// What is moving on the screen, and since when. It carries over from frame
+// to frame.
+struct Motion {
+    cursor: CursorAnimation,
+    // Whether the cursor was last drawn in terminal mode, where it snaps.
+    cursor_in_terminal: bool,
+    scrolling: HashMap<GridId, Scrolling>,
+    fades: Vec<TextFade>,
+    slides: Vec<TextSlide>,
+    // When each float started opening.
+    float_since: HashMap<GridId, Instant>,
+    // When the floats opening together started.
+    float_group: Option<Instant>,
+    floats_moving: bool,
+    backdrop_since: Option<Instant>,
+}
+
+impl Motion {
+    fn new() -> Self {
+        Self {
+            cursor: CursorAnimation::new(),
+            cursor_in_terminal: false,
+            scrolling: HashMap::new(),
+            fades: Vec::new(),
+            slides: Vec::new(),
+            float_since: HashMap::new(),
+            float_group: None,
+            floats_moving: false,
+            backdrop_since: None,
+        }
+    }
+
+    // Stops the scrolls and the text animations, which would animate from
+    // content that is no longer there.
+    fn stop(&mut self) {
+        self.scrolling.clear();
+        self.fades.clear();
+        self.slides.clear();
+    }
+}
+
+// What a frame draws, built again each frame. Some of it is also read after
+// the frame (the cursor's cell, for the input method).
+#[derive(Default)]
+struct Drawn {
+    instances: Vec<Instance>,
+    segments: Vec<Segment>,
+    cursor_quad: Option<([[f32; 2]; 4], u32)>,
+    cursor_text: std::ops::Range<u32>,
+    mcursors: Vec<Instance>,
+    ui_range: std::ops::Range<u32>,
+    // Input method text over the cursor.
+    preedit_range: std::ops::Range<u32>,
+    // The cursor's cell: x, y, width, height.
+    cursor_cell: Option<[f32; 4]>,
+}
+
+impl Drawn {
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.segments.clear();
+        self.cursor_quad = None;
+        self.cursor_text = 0..0;
+        self.mcursors.clear();
+        self.ui_range = 0..0;
+        self.preedit_range = 0..0;
+        self.cursor_cell = None;
+    }
 }
 
 struct Wallpaper {
@@ -123,6 +201,12 @@ struct Wallpaper {
 }
 
 const WALLPAPER_FADE: Duration = Duration::from_millis(250);
+
+impl Wallpaper {
+    fn fading(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < WALLPAPER_FADE
+    }
+}
 
 #[derive(Default)]
 struct PreviewPaint {
@@ -204,45 +288,22 @@ impl Renderer {
             rows: HashMap::new(),
             images_seen: 0,
             frame: 0,
-            instances: Vec::new(),
-            segments: Vec::new(),
+            drawn: Drawn::default(),
+            style: Style::from(config),
+            motion: Motion::new(),
             background: (r as u32) << 16 | (g as u32) << 8 | b as u32,
             opacity: config.opacity,
             snapshot: None,
             bars: HashMap::new(),
             record: crate::snapshot::Recorder::from_env(),
-            cursor: CursorAnimation::new(),
-            cursor_duration: Duration::from_millis(config.cursor_animation_ms),
-            cursor_trail: config.cursor_trail,
-            cursor_in_terminal: false,
             cursor_pipeline,
-            cursor_quad: None,
-            cursor_text: 0..0,
             ui_images: Vec::new(),
-            mcursors: Vec::new(),
-            ui_range: 0..0,
-            preedit_range: 0..0,
-            cursor_cell: None,
-            scrolling: HashMap::new(),
-            scroll_duration: Duration::from_millis(config.scroll_animation_ms),
             animating: false,
-            floating_shadow: config.floating_shadow,
-            backdrop: config.backdrop,
-            backdrop_since: None,
             last_present: None,
-            text_fade: Duration::from_millis(config.text_fade_ms),
-            float_animation: Duration::from_millis(config.float_animation_ms),
-            float_since: HashMap::new(),
-            float_group: None,
-            floats_moving: false,
-            fades: Vec::new(),
-            text_slide: Duration::from_millis(config.text_slide_ms),
-            slides: Vec::new(),
             atlas_epoch: 0,
             preview: PreviewPaint::default(),
             images,
             wallpaper: None,
-            wallpaper_opacity: config.background_image_opacity,
         })
     }
 
@@ -307,7 +368,7 @@ impl Renderer {
     fn reload_font(&mut self) {
         self.fonts.set(&self.font_request, self.scale);
         self.clear_atlas();
-        self.scrolling.clear();
+        self.motion.scrolling.clear();
     }
 
     fn clear_atlas(&mut self) {
@@ -318,14 +379,12 @@ impl Renderer {
     }
 
     pub fn reset_animations(&mut self) {
-        self.scrolling.clear();
-        self.fades.clear();
-        self.slides.clear();
+        self.motion.stop();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         self.gpu.resize(width, height);
-        self.scrolling.clear();
+        self.motion.scrolling.clear();
     }
 
     fn process_changes(&mut self, changes: Vec<GridChange>, now: Instant) {
@@ -347,17 +406,18 @@ impl Renderer {
                         right,
                     };
                     let duration = if animate {
-                        self.scroll_duration
+                        self.style.scroll
                     } else {
                         Duration::ZERO
                     };
-                    self.scrolling
+                    self.motion
+                        .scrolling
                         .entry(grid)
                         .or_default()
                         .scroll(region, rows, duration, now);
                 }
                 GridChange::Reset { grid } => {
-                    self.scrolling.remove(&grid);
+                    self.motion.scrolling.remove(&grid);
                 }
                 GridChange::Slide {
                     row_id,
@@ -365,20 +425,20 @@ impl Renderer {
                     end,
                     shift,
                 } => {
-                    if self.text_slide.is_zero() {
+                    if self.style.text_slide.is_zero() {
                         continue;
                     }
                     let mut from = shift as f32;
-                    let duration = self.text_slide;
-                    if let Some(i) = self.slides.iter().position(|s| s.row_id == row_id) {
-                        let old = self.slides.swap_remove(i);
+                    let duration = self.style.text_slide;
+                    if let Some(i) = self.motion.slides.iter().position(|s| s.row_id == row_id) {
+                        let old = self.motion.slides.swap_remove(i);
                         from += slide_offset(
                             old.from,
                             now.saturating_duration_since(old.since),
                             duration,
                         );
                     }
-                    self.slides.push(TextSlide {
+                    self.motion.slides.push(TextSlide {
                         row_id,
                         start,
                         end,
@@ -387,8 +447,8 @@ impl Renderer {
                     });
                 }
                 GridChange::Typed { row_id, start, end } => {
-                    if !self.text_fade.is_zero() {
-                        self.fades.push(TextFade {
+                    if !self.style.text_fade.is_zero() {
+                        self.motion.fades.push(TextFade {
                             row_id,
                             start,
                             end,
@@ -413,22 +473,14 @@ impl Renderer {
         // Without a frame the changes are dropped: there is nothing on the
         // screen to animate them from.
         let Frame::Ready(frame) = self.gpu.acquire()? else {
-            self.scrolling.clear();
-            self.fades.clear();
-            self.slides.clear();
+            self.motion.stop();
             self.animating = false;
             return Ok(None);
         };
         let acquired = Instant::now();
         self.frame += 1;
         log::trace!("frame {} (animation: {})", self.frame, self.animating);
-        self.instances.clear();
-        self.segments.clear();
-        self.cursor_quad = None;
-        self.cursor_text = 0..0;
-        self.preedit_range = 0..0;
-        self.cursor_cell = None;
-        self.mcursors.clear();
+        self.drawn.clear();
         if images.revision() != self.images_seen {
             self.images_seen = images.revision();
             self.rows.clear();
@@ -453,37 +505,42 @@ impl Renderer {
                 log::error!("the visible glyphs do not fit in the atlas");
             }
         }
-        self.scrolling.retain(|id, _| state.grids.contains_key(id));
+        self.motion
+            .scrolling
+            .retain(|id, _| state.grids.contains_key(id));
         self.bars.retain(|id, _| state.grids.contains_key(id));
         let mut scrolling = false;
-        for s in self.scrolling.values_mut() {
+        for s in self.motion.scrolling.values_mut() {
             scrolling |= s.prune(acquired);
         }
-        let fade = self.text_fade;
-        self.fades
+        let fade = self.style.text_fade;
+        self.motion
+            .fades
             .retain(|f| acquired.saturating_duration_since(f.since) < fade);
-        let slide = self.text_slide;
-        self.slides
+        let slide = self.style.text_slide;
+        self.motion
+            .slides
             .retain(|s| acquired.saturating_duration_since(s.since) < slide);
         let cursor_moving = self.assemble(&order, state, overlays, bar_highlight, acquired);
-        let ui_start = self.instances.len() as u32;
-        self.instances.extend_from_slice(&self.ui_images);
-        self.instances.extend_from_slice(&self.mcursors);
-        self.ui_range = ui_start..self.instances.len() as u32;
+        let ui_start = self.drawn.instances.len() as u32;
+        self.drawn.instances.extend_from_slice(&self.ui_images);
+        self.drawn.instances.extend_from_slice(&self.drawn.mcursors);
+        self.drawn.ui_range = ui_start..self.drawn.instances.len() as u32;
         self.assemble_preview(pane.as_ref().map(|p| p.rect));
         if self.assemble_preedit(state, overlays, images) {
-            self.cursor_quad = None;
-            self.cursor_text = 0..0;
+            self.drawn.cursor_quad = None;
+            self.drawn.cursor_text = 0..0;
         }
         self.animating = scrolling
             || cursor_moving
-            || !self.fades.is_empty()
-            || !self.slides.is_empty()
-            || self.floats_moving
-            || self.bars.values().any(|b| b.fading(acquired));
+            || !self.motion.fades.is_empty()
+            || !self.motion.slides.is_empty()
+            || self.motion.floats_moving
+            || self.bars.values().any(|b| b.fading(acquired))
+            || self.wallpaper.as_ref().is_some_and(|w| w.fading(acquired));
         let rows = &self.rows;
         for &(id, _, _) in &order {
-            self.scrolling.entry(id).or_default().set_snapshot(
+            self.motion.scrolling.entry(id).or_default().set_snapshot(
                 state.grids[&id]
                     .rows
                     .iter()
@@ -500,11 +557,11 @@ impl Renderer {
         self.pipeline.upload(
             &self.gpu.device,
             &self.gpu.queue,
-            &self.instances,
+            &self.drawn.instances,
             screen,
             self.shadow_blur(),
         );
-        if let Some((corners, rgb)) = self.cursor_quad {
+        if let Some((corners, rgb)) = self.drawn.cursor_quad {
             self.cursor_pipeline
                 .upload(&self.gpu.queue, corners, rgb, screen);
         }
@@ -545,7 +602,7 @@ impl Renderer {
                 Some((texture, quad)) => {
                     self.images
                         .draw_one(&mut pass, texture, quad, [0, 0, size[0], size[1]], size);
-                    for run in self.segments.split_inclusive(|s| s.replace) {
+                    for run in self.drawn.segments.split_inclusive(|s| s.replace) {
                         self.pipeline.draw(&mut pass, run, size);
                         if let Some(base) = run.last().filter(|s| s.replace)
                             && let Some(scissor) = base.scissor
@@ -555,25 +612,25 @@ impl Renderer {
                         }
                     }
                 }
-                None => self.pipeline.draw(&mut pass, &self.segments, size),
+                None => self.pipeline.draw(&mut pass, &self.drawn.segments, size),
             }
             let ui = Segment {
-                range: self.ui_range.clone(),
+                range: self.drawn.ui_range.clone(),
                 scissor: None,
                 replace: false,
             };
             self.pipeline.draw(&mut pass, &[ui], size);
-            if self.cursor_quad.is_some() {
+            if self.drawn.cursor_quad.is_some() {
                 self.cursor_pipeline.draw(&mut pass, size);
                 let text = Segment {
-                    range: self.cursor_text.clone(),
+                    range: self.drawn.cursor_text.clone(),
                     scissor: None,
                     replace: false,
                 };
                 self.pipeline.draw(&mut pass, &[text], size);
             }
             let preedit = Segment {
-                range: self.preedit_range.clone(),
+                range: self.drawn.preedit_range.clone(),
                 scissor: None,
                 replace: false,
             };
@@ -618,7 +675,7 @@ impl Renderer {
 
     // Where the cursor was drawn last frame, in window pixels: x, y, width, height.
     pub fn cursor_cell(&self) -> Option<[f32; 4]> {
-        self.cursor_cell
+        self.drawn.cursor_cell
     }
 
     // Draws the text an input method is composing over the cursor, underlined,
@@ -632,7 +689,7 @@ impl Renderer {
         let Some(preedit) = &overlays.preedit else {
             return false;
         };
-        let Some([x, y, _, _]) = self.cursor_cell else {
+        let Some([x, y, _, _]) = self.drawn.cursor_cell else {
             return false;
         };
         let (width, caret_col) = (preedit.cells.len(), preedit.caret_col);
@@ -667,10 +724,11 @@ impl Renderer {
         }
         let m = self.fonts.metrics;
         let fg = state.hl.defaults().fg;
-        let start = self.instances.len() as u32;
-        self.instances
+        let start = self.drawn.instances.len() as u32;
+        self.drawn
+            .instances
             .extend(out.bg.iter().chain(&out.fg).map(|i| shifted(i, x, y)));
-        self.instances.push(Instance::solid(
+        self.drawn.instances.push(Instance::solid(
             x,
             y + m.underline_y,
             width as f32 * m.width,
@@ -679,7 +737,7 @@ impl Renderer {
         ));
         if let Some(col) = caret_col {
             let bar = (self.scale as f32).round().max(1.0);
-            self.instances.push(Instance::solid(
+            self.drawn.instances.push(Instance::solid(
                 x + col as f32 * m.width,
                 y,
                 bar,
@@ -687,7 +745,7 @@ impl Renderer {
                 fg,
             ));
         }
-        self.preedit_range = start..self.instances.len() as u32;
+        self.drawn.preedit_range = start..self.drawn.instances.len() as u32;
         true
     }
 
@@ -708,15 +766,7 @@ impl Renderer {
     }
 
     pub fn apply_config(&mut self, config: &Config) {
-        self.cursor_duration = Duration::from_millis(config.cursor_animation_ms);
-        self.cursor_trail = config.cursor_trail;
-        self.scroll_duration = Duration::from_millis(config.scroll_animation_ms);
-        self.floating_shadow = config.floating_shadow;
-        self.backdrop = config.backdrop;
-        self.text_fade = Duration::from_millis(config.text_fade_ms);
-        self.float_animation = Duration::from_millis(config.float_animation_ms);
-        self.text_slide = Duration::from_millis(config.text_slide_ms);
-        self.wallpaper_opacity = config.background_image_opacity;
+        self.style = Style::from(config);
     }
 
     pub fn clear_wallpaper(&mut self) {
@@ -776,13 +826,14 @@ impl Renderer {
                 ))
             })
             .collect();
-        self.float_since
+        self.motion
+            .float_since
             .retain(|id, _| eligible.iter().any(|(e, _)| e == id));
-        if eligible.is_empty() || self.float_animation.is_zero() {
-            self.float_group = None;
+        if eligible.is_empty() || self.style.float_animation.is_zero() {
+            self.motion.float_group = None;
             return;
         }
-        let done = now.checked_sub(self.float_animation).unwrap_or(now);
+        let done = now.checked_sub(self.style.float_animation).unwrap_or(now);
         let cursor = order
             .iter()
             .find(|(id, _, _)| *id == state.cursor.grid)
@@ -794,21 +845,21 @@ impl Renderer {
             });
         let open: Vec<CellRect> = eligible
             .iter()
-            .filter(|(id, _)| self.float_since.contains_key(id))
+            .filter(|(id, _)| self.motion.float_since.contains_key(id))
             .map(|&(_, r)| r)
             .collect();
         for (id, rect) in eligible {
-            if self.float_since.contains_key(&id) {
+            if self.motion.float_since.contains_key(&id) {
                 continue;
             }
             let at_cursor = cursor.is_some_and(|c| rect.touches(&c) && !rect.contains(&c));
-            let since = match self.float_group {
+            let since = match self.motion.float_group {
                 _ if at_cursor => done,
-                Some(g) if now.saturating_duration_since(g) < self.float_animation => g,
+                Some(g) if now.saturating_duration_since(g) < self.style.float_animation => g,
                 _ if open.iter().any(|o| o.touches(&rect)) => done,
-                _ => *self.float_group.insert(now),
+                _ => *self.motion.float_group.insert(now),
             };
-            self.float_since.insert(id, since);
+            self.motion.float_since.insert(id, since);
         }
     }
 
@@ -917,7 +968,7 @@ impl Renderer {
         now: Instant,
     ) -> bool {
         let m = self.fonts.metrics;
-        self.floats_moving = false;
+        self.motion.floats_moving = false;
         self.open_floats(order, state, now);
         let cursor = state.cursor;
         let mut cursor_at: Option<(f32, f32, f32, Vec<Instance>)> = None;
@@ -952,7 +1003,7 @@ impl Renderer {
         };
         let mut veil_drawn = false;
 
-        let shadowed: Vec<(GridId, CellRect)> = if self.floating_shadow {
+        let shadowed: Vec<(GridId, CellRect)> = if self.style.floating_shadow {
             order
                 .iter()
                 .filter(|&&(id, _, _)| {
@@ -987,32 +1038,31 @@ impl Renderer {
                 .get(&id)
                 .is_some_and(|p| matches!(p.layer, Layer::Float { .. }));
             if floating && !veil_drawn && veil > 0.0 {
-                let start = self.instances.len() as u32;
-                self.instances.push(veil_quad(veil));
-                self.segments.push(Segment {
-                    range: start..self.instances.len() as u32,
+                let start = self.drawn.instances.len() as u32;
+                self.drawn.instances.push(veil_quad(veil));
+                self.drawn.segments.push(Segment {
+                    range: start..self.drawn.instances.len() as u32,
                     scissor: None,
                     replace: false,
                 });
                 veil_drawn = true;
             }
             if is_plugin_backdrop(id) {
-                if self.backdrop > 0.0 {
-                    let start = self.instances.len() as u32;
-                    self.instances.push(veil_quad(self.backdrop));
-                    self.segments.push(Segment {
-                        range: start..self.instances.len() as u32,
+                if self.style.backdrop > 0.0 {
+                    let start = self.drawn.instances.len() as u32;
+                    self.drawn.instances.push(veil_quad(self.style.backdrop));
+                    self.drawn.segments.push(Segment {
+                        range: start..self.drawn.instances.len() as u32,
                         scissor: None,
                         replace: false,
                     });
                 }
                 continue;
             }
-            let opening = self
-                .float_since
-                .get(&id)
-                .is_some_and(|&since| now.saturating_duration_since(since) < self.float_animation);
-            let (inst_start, seg_start) = (self.instances.len(), self.segments.len());
+            let opening = self.motion.float_since.get(&id).is_some_and(|&since| {
+                now.saturating_duration_since(since) < self.style.float_animation
+            });
+            let (inst_start, seg_start) = (self.drawn.instances.len(), self.drawn.segments.len());
             let (ox, oy) = (left as f32 * m.width, top as f32 * m.height);
             let (gw, gh) = (
                 grid.width() as f32 * m.width,
@@ -1026,11 +1076,11 @@ impl Renderer {
             if let Some(group) = shadow_groups.iter().find(|g| g[0].0 == id) {
                 let blur = self.shadow_blur();
                 let color = pack_rgba(0x000000, shadow_alpha(self.background));
-                let start = self.instances.len() as u32;
+                let start = self.drawn.instances.len() as u32;
                 for &(_, r) in group {
                     let (x, y) = (r.col as f32 * m.width, r.row as f32 * m.height);
                     let (w, h) = (r.width as f32 * m.width, r.height as f32 * m.height);
-                    self.instances.push(Instance {
+                    self.drawn.instances.push(Instance {
                         pos: [x - blur, y - blur + blur * 0.4],
                         size: [w + 2.0 * blur, h + 2.0 * blur],
                         uv: [0.0; 2],
@@ -1038,8 +1088,8 @@ impl Renderer {
                         kind: KIND_SHADOW,
                     });
                 }
-                self.segments.push(Segment {
-                    range: start..self.instances.len() as u32,
+                self.drawn.segments.push(Segment {
+                    range: start..self.drawn.instances.len() as u32,
                     scissor: None,
                     replace: false,
                 });
@@ -1050,46 +1100,50 @@ impl Renderer {
                 .is_some_and(|p| p.layer == Layer::Window)
             {
                 push_base(
-                    &mut self.instances,
-                    &mut self.segments,
+                    &mut self.drawn.instances,
+                    &mut self.drawn.segments,
                     self.background,
                     self.opacity,
                     [ox, oy, gw, gh],
                 );
             }
-            let start = self.instances.len() as u32;
+            let start = self.drawn.instances.len() as u32;
             let placed: Vec<(f32, &RowInstances)> = rows
                 .iter()
                 .enumerate()
                 .map(|(i, r)| (oy + i as f32 * m.height, *r))
                 .collect();
-            push_rows(&mut self.instances, ox, &placed);
-            if !self.fades.is_empty() || !self.slides.is_empty() {
+            push_rows(&mut self.drawn.instances, ox, &placed);
+            if !self.motion.fades.is_empty() || !self.motion.slides.is_empty() {
                 let total: usize = rows.iter().map(|r| r.fg.len()).sum();
-                let mut at = self.instances.len() - total;
+                let mut at = self.drawn.instances.len() - total;
                 for (row, instances) in grid.rows.iter().zip(&rows) {
-                    let glyphs = &mut self.instances[at..at + instances.fg.len()];
+                    let glyphs = &mut self.drawn.instances[at..at + instances.fg.len()];
                     at += instances.fg.len();
                     let cells = |start: usize, end: usize| {
                         ox + start as f32 * m.width..ox + end as f32 * m.width
                     };
                     let fades: Vec<_> = self
+                        .motion
                         .fades
                         .iter()
                         .filter(|f| f.row_id == row.id)
                         .map(|f| {
-                            let alpha =
-                                fade_alpha(now.saturating_duration_since(f.since), self.text_fade);
+                            let alpha = fade_alpha(
+                                now.saturating_duration_since(f.since),
+                                self.style.text_fade,
+                            );
                             (cells(f.start, f.end), alpha)
                         })
                         .collect();
                     let slides: Vec<_> = self
+                        .motion
                         .slides
                         .iter()
                         .filter(|s| s.row_id == row.id)
                         .map(|s| {
                             let elapsed = now.saturating_duration_since(s.since);
-                            let offset = slide_offset(s.from, elapsed, self.text_slide);
+                            let offset = slide_offset(s.from, elapsed, self.style.text_slide);
                             (cells(s.start, s.end), -(offset * m.width).round())
                         })
                         .collect();
@@ -1111,14 +1165,19 @@ impl Renderer {
                     }
                 }
             }
-            self.segments.push(Segment {
-                range: start..self.instances.len() as u32,
+            self.drawn.segments.push(Segment {
+                range: start..self.drawn.instances.len() as u32,
                 scissor: (id != MAIN_GRID).then(|| scissor(ox, oy, gw, gh)),
                 replace: false,
             });
 
             let mut row_offset = vec![0.0f32; grid.height()];
-            for anim in self.scrolling.get(&id).map_or(&[][..], |s| &s.animations) {
+            for anim in self
+                .motion
+                .scrolling
+                .get(&id)
+                .map_or(&[][..], |s| &s.animations)
+            {
                 let offset = (anim.offset(now) * m.height).round();
                 let Region {
                     top,
@@ -1150,16 +1209,16 @@ impl Renderer {
                     placed.push((y, row));
                 }
                 push_base(
-                    &mut self.instances,
-                    &mut self.segments,
+                    &mut self.drawn.instances,
+                    &mut self.drawn.segments,
                     self.background,
                     self.opacity,
                     [x0, y0, x1 - x0, y1 - y0],
                 );
-                let start = self.instances.len() as u32;
-                push_rows(&mut self.instances, ox, &placed);
-                self.segments.push(Segment {
-                    range: start..self.instances.len() as u32,
+                let start = self.drawn.instances.len() as u32;
+                push_rows(&mut self.drawn.instances, ox, &placed);
+                self.drawn.segments.push(Segment {
+                    range: start..self.drawn.instances.len() as u32,
                     scissor: Some(scissor(x0, y0, x1 - x0, y1 - y0)),
                     replace: false,
                 });
@@ -1168,15 +1227,15 @@ impl Renderer {
 
             let mut oy = oy;
             if opening {
-                let t = now.saturating_duration_since(self.float_since[&id]);
-                let p = t.as_secs_f32() / self.float_animation.as_secs_f32();
-                let alpha = fade_alpha(t, self.float_animation);
+                let t = now.saturating_duration_since(self.motion.float_since[&id]);
+                let p = t.as_secs_f32() / self.style.float_animation.as_secs_f32();
+                let alpha = fade_alpha(t, self.style.float_animation);
                 let dy = ((1.0 - p).powi(3) * m.height * 0.25).round();
-                for inst in &mut self.instances[inst_start..] {
+                for inst in &mut self.drawn.instances[inst_start..] {
                     inst.color = scale_alpha(inst.color, alpha);
                     inst.pos[1] += dy;
                 }
-                for seg in &mut self.segments[seg_start..] {
+                for seg in &mut self.drawn.segments[seg_start..] {
                     if let Some(s) = &mut seg.scissor {
                         let y = (s[1] + dy as u32).min(screen[1] as u32);
                         s[3] = s[3].min(screen[1] as u32 - y);
@@ -1184,7 +1243,7 @@ impl Renderer {
                     }
                 }
                 oy += dy;
-                self.floats_moving = true;
+                self.motion.floats_moving = true;
             }
             if state
                 .placements
@@ -1197,8 +1256,8 @@ impl Renderer {
                     min: 2.0 * m.height,
                 };
                 push_scrollbar(
-                    &mut self.instances,
-                    &mut self.segments,
+                    &mut self.drawn.instances,
+                    &mut self.drawn.segments,
                     &mut self.bars,
                     bar,
                     id,
@@ -1241,7 +1300,7 @@ impl Renderer {
         let x = ox + cursor.col as f32 * m.width;
         let y = oy + cursor.row as f32 * m.height;
         let w = m.width * if wide { 2.0 } else { 1.0 };
-        self.cursor_cell = Some([x, y + dy, w, m.height]);
+        self.drawn.cursor_cell = Some([x, y + dy, w, m.height]);
         let fraction = mode.cell_percentage as f32 / 100.0;
         let rect = match mode.cursor_shape {
             CursorShape::Block => [x, y, w, m.height],
@@ -1252,36 +1311,43 @@ impl Renderer {
             }
         };
         let in_terminal = state.mode == Mode::Terminal;
-        let snap = in_terminal || in_terminal != self.cursor_in_terminal;
-        self.cursor_in_terminal = in_terminal;
-        self.cursor.retarget(
+        let snap = in_terminal || in_terminal != self.motion.cursor_in_terminal;
+        self.motion.cursor_in_terminal = in_terminal;
+        self.motion.cursor.retarget(
             rect,
             [m.width, m.height],
             if snap {
                 Duration::ZERO
             } else {
-                self.cursor_duration
+                self.style.cursor
             },
-            self.cursor_trail,
+            self.style.cursor_trail,
             now,
         );
-        let (corners, settled) = self.cursor.update(now);
-        self.cursor_quad = Some((corners.map(|[cx, cy]| [cx, cy + dy]), bg));
+        let (corners, settled) = self.motion.cursor.update(now);
+        self.drawn.cursor_quad = Some((corners.map(|[cx, cy]| [cx, cy + dy]), bg));
         for &(r, c) in &overlays.mcursors {
             let (x, y) = ((c as f32 - 1.0) * m.width, (r as f32 - 1.0) * m.height);
             match mode.cursor_shape {
                 CursorShape::Vertical => {
                     let bw = (m.width * fraction).round().max(1.0);
-                    self.mcursors.push(Instance::solid(x, y, bw, m.height, bg));
+                    self.drawn
+                        .mcursors
+                        .push(Instance::solid(x, y, bw, m.height, bg));
                 }
                 CursorShape::Horizontal => {
                     let ch = (m.height * fraction).round().max(1.0);
-                    self.mcursors
-                        .push(Instance::solid(x, y + m.height - ch, m.width, ch, bg));
+                    self.drawn.mcursors.push(Instance::solid(
+                        x,
+                        y + m.height - ch,
+                        m.width,
+                        ch,
+                        bg,
+                    ));
                 }
                 CursorShape::Block => {
                     let t = (m.width / 9.0).round().max(1.0);
-                    self.mcursors.extend([
+                    self.drawn.mcursors.extend([
                         Instance::solid(x, y, m.width, t, bg),
                         Instance::solid(x, y + m.height - t, m.width, t, bg),
                         Instance::solid(x, y, t, m.height, bg),
@@ -1291,7 +1357,7 @@ impl Renderer {
             }
         }
 
-        let start = self.instances.len() as u32;
+        let start = self.drawn.instances.len() as u32;
         if settled && mode.cursor_shape == CursorShape::Block {
             let y = y + dy;
             let cell_rect = [x, y, x + w, y + m.height];
@@ -1300,14 +1366,14 @@ impl Renderer {
                     continue;
                 }
                 if let Some(clipped) = clip(&shifted(inst, 0.0, y), cell_rect) {
-                    self.instances.push(Instance {
+                    self.drawn.instances.push(Instance {
                         color: pack_rgb(fg),
                         ..clipped
                     });
                 }
             }
         }
-        self.cursor_text = start..self.instances.len() as u32;
+        self.drawn.cursor_text = start..self.drawn.instances.len() as u32;
         !settled || fading
     }
 
@@ -1394,11 +1460,11 @@ impl Renderer {
         if p.key.is_none() {
             return;
         }
-        let start = self.instances.len() as u32;
-        self.instances.extend_from_slice(&p.rects);
-        let mid = self.instances.len() as u32;
-        self.instances.extend_from_slice(&p.glyphs);
-        let end = self.instances.len() as u32;
+        let start = self.drawn.instances.len() as u32;
+        self.drawn.instances.extend_from_slice(&p.rects);
+        let mid = self.drawn.instances.len() as u32;
+        self.drawn.instances.extend_from_slice(&p.glyphs);
+        let end = self.drawn.instances.len() as u32;
         p.rect_range = start..mid;
         p.glyph_range = mid..end;
         p.panel = panel.map(|[x, y, w, h]| scissor(x, y, w, h));
@@ -1469,9 +1535,8 @@ impl Renderer {
                     ((screen[1] - size[1]) / 2.0).round(),
                 ],
                 size,
-                alpha: self.wallpaper_opacity * t.min(1.0),
+                alpha: self.style.wallpaper_opacity * t.min(1.0),
             });
-            self.animating |= t < 1.0;
         }
         self.images
             .upload(&self.gpu.device, &self.gpu.queue, &quads, screen);
@@ -1479,13 +1544,13 @@ impl Renderer {
     }
 
     fn backdrop_level(&mut self, active: bool, now: Instant) -> (f32, bool) {
-        if !active || self.backdrop <= 0.0 {
-            self.backdrop_since = None;
+        if !active || self.style.backdrop <= 0.0 {
+            self.motion.backdrop_since = None;
             return (0.0, false);
         }
-        let since = *self.backdrop_since.get_or_insert(now);
+        let since = *self.motion.backdrop_since.get_or_insert(now);
         let t = now.saturating_duration_since(since).as_secs_f32() / 0.12;
-        (self.backdrop * t.min(1.0), t < 1.0)
+        (self.style.backdrop * t.min(1.0), t < 1.0)
     }
 }
 
