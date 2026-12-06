@@ -25,7 +25,7 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | 4 | Pointer routing out of App | Strong | done |
 | 5 | Frame plan separate from GPU submission | Worth exploring | not started |
 | 6 | Server lifecycle behind a port | Worth exploring | done (pure machine; no port) |
-| 7 | Desktop-shell seam for platform behaviour | Speculative | not started |
+| 7 | Desktop-shell seam for platform behaviour | Speculative | done for app.rs/main.rs (pure rules; no recording adapter) |
 
 Update this table as candidates are taken, rejected or done. If a candidate is rejected for a reason a future review would need to know, record it as an ADR in `docs/adr/`.
 
@@ -207,6 +207,12 @@ None of these need a GPU.
 **Deepening:** one shell module whose pure decisions are shared, with one adapter per OS plus a recording adapter for tests.
 
 **Dependency category:** ports & adapters.
+
+**Outcome:** `platform/` holds the window and app-shell behaviour that differs by OS. `platform/mod.rs` is the only place with `cfg`s: each function exists on every OS and dispatches to `platform/windows.rs` or `platform/macos.rs` (the old `macos.rs`), or does the fallback inline. `app.rs` went from 17 `cfg` blocks to 5 (the `UserEvent` dead-code attributes and the WSL path rule); `main.rs` has only the subsystem attribute.
+- Moved in: window attributes (icon, taskbar, transparency, Option as Alt), the menu bar, cloaking, blur, the saved placement, `ctrl_down`, recent items, the Dock badge, the title bar, `detach`, the event loop setup, and the preview font fallback.
+- Pure rules compiled and tested on every OS: `titlebar_color` (enabled, opacity, drawn, background, dark mode), `badge_label`, `is_dark`. `App::update_titlebar` now runs everywhere; `set_titlebar` is a no-op off macOS.
+- No recording adapter. The rules are plain functions, so their tests need no fake, and a trait over the system calls would have one real adapter per build.
+- Left alone: `clipboard.rs`, `nvim/launch.rs`, `renderer/`, `snapshot.rs`. Each already holds one feature with its per-OS backends side by side, and `launch.rs` mostly uses `cfg!`, which compiles on every OS.
 
 ## Domain glossary (draft)
 

@@ -411,3 +411,51 @@ pub fn set_badge(label: &str) {
             .setBadgeLabel(label.as_deref());
     }
 }
+
+pub fn window_attributes(
+    attrs: winit::window::WindowAttributes,
+    opacity: f32,
+    keys: crate::input::OptionAsAlt,
+) -> winit::window::WindowAttributes {
+    use winit::platform::macos::WindowAttributesExtMacOS;
+    attrs
+        .with_transparent(opacity < 1.0)
+        .with_option_as_alt(option_as_alt(keys))
+}
+
+pub fn set_option_as_alt(window: &winit::window::Window, keys: crate::input::OptionAsAlt) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.set_option_as_alt(option_as_alt(keys));
+}
+
+fn option_as_alt(keys: crate::input::OptionAsAlt) -> winit::platform::macos::OptionAsAlt {
+    use crate::input::OptionAsAlt as Keys;
+    use winit::platform::macos::OptionAsAlt;
+    match keys {
+        Keys::None => OptionAsAlt::None,
+        Keys::Left => OptionAsAlt::OnlyLeft,
+        Keys::Right => OptionAsAlt::OnlyRight,
+        Keys::Both => OptionAsAlt::Both,
+    }
+}
+
+// Started from a terminal, hands over to a copy of this process in the
+// background and gives the shell back, like `open` and `mvim`. --wait stays.
+pub fn detach(config: &crate::config::Config) -> anyhow::Result<bool> {
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if config.wait || config.hidden || !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(crate::nvim::CHILD_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(true)
+}
