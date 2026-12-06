@@ -10,8 +10,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use winit::event_loop::EventLoopProxy;
 
 use super::ext::{self, LuaFeatures};
-use super::handler::{Handoff, NextServer, RedrawHandler, Writer};
+use super::handler::{Handoff, RedrawHandler, Writer};
 use super::launch;
+use super::lifecycle::{Ended, Lifecycle, Release, Step};
 use super::{NvimCommand, coalesce};
 use crate::app::UserEvent;
 use crate::config::NvimLaunch;
@@ -43,12 +44,11 @@ async fn session(
     let started = Instant::now();
     let mut cmd = launch::command(launch);
     let mut size = (cols, rows);
+    let mut life = Lifecycle::new();
     // The server this window started, while the window is attached to
     // another one after :connect. It runs over our stdio, so it is kept
     // alive here: :connect back to it still works.
     let mut first_server: Option<KeptServer> = None;
-    let mut bridged = false;
-    let mut tie_to_gui = false;
     loop {
         log::info!("starting: {:?}", cmd.as_std());
         let handoff = Arc::new(Handoff::default());
@@ -70,19 +70,20 @@ async fn session(
             .context("nvim_ui_attach failed")?;
         log::info!("ui_attach done after {:?}", started.elapsed());
         tokio::spawn(install_lua(nvim.clone(), lua));
-        if !bridged
+        let ties = life.ties();
+        if ties.to_parent
             && cfg!(not(windows))
             && let Err(err) = nvim.exec_lua(EXIT_WITH_PARENT, vec![]).await
         {
             log::warn!("cannot tie the server to nvright's process: {err}");
         }
-        if tie_to_gui && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await {
+        if ties.to_gui
+            && let Err(err) = nvim.exec_lua(EXIT_WITH_GUI, vec![]).await
+        {
             log::warn!(":restart: cannot tie the server to the window: {err}");
         }
 
-        // A server reached with :connect is not ours to quit: closing the
-        // window only leaves it, as `nvim --remote-ui` does.
-        let leave_on_quit = bridged && !tie_to_gui;
+        let leave_on_quit = life.leave_on_quit();
         let outcome = {
             let commands_done = command_loop(nvim.clone(), &mut commands, &mut size, leave_on_quit);
             tokio::pin!(commands_done);
@@ -96,68 +97,63 @@ async fn session(
             }
         };
         let next = handoff.next.lock().unwrap().take();
+        // After :connect the RPC task may have ended before we were woken:
+        // Neovim closes the channel of the server this window started.
+        let (ended, io_result) = match outcome {
+            Outcome::Left => (Ended::Left, None),
+            Outcome::Exited(result) => (Ended::Closed(next), Some(result)),
+            Outcome::Connect => (Ended::Closed(next), None),
+        };
+        let step = life.ended(ended);
 
-        if let Outcome::Left = outcome {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                nvim.exec_lua(UNTIE_FROM_GUI, vec![]),
-            )
-            .await;
-            io.abort();
-            drop(nvim);
-            drop(child);
-            if let Some(server) = first_server.take() {
-                server.close().await;
-            }
-            return Ok("left the server, which keeps running".into());
-        }
-        // :connect. Neovim already detached us and the old server goes on. It
-        // also closes the channel if it is the one this window started, so the
-        // RPC task may have ended before we were woken.
-        if let Some(NextServer::Connect(addr)) = next {
-            if bridged {
-                // A server reached through the bridge: closing the bridge
-                // only leaves it. Drop the hook that would make a server we
-                // :restart-ed exit along with the window.
+        let status = match step.release() {
+            Release::Untie => {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
                     nvim.exec_lua(UNTIE_FROM_GUI, vec![]),
                 )
                 .await;
                 io.abort();
-            } else {
-                first_server = Some(KeptServer { io, child });
+                drop(nvim);
+                drop(child);
+                None
             }
-            cmd = launch::bridge_command(launch, &addr)
-                .context(":connect: cannot write the bridge script")?;
-            bridged = true;
-            tie_to_gui = false;
-            let _ = proxy.send_event(UserEvent::NvimReattached);
-            continue;
-        }
-        let Outcome::Exited(io_result) = outcome else {
-            unreachable!("woken for :connect without an address");
+            Release::Keep => {
+                first_server = Some(KeptServer { io, child });
+                None
+            }
+            Release::Reap => {
+                drop(nvim);
+                let io_result = match io_result {
+                    Some(result) => result,
+                    None => io.await,
+                };
+                match io_result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) if err.is_channel_closed() => {}
+                    Ok(Err(err)) => log::warn!("RPC loop ended with an error: {err}"),
+                    Err(err) => log::warn!("RPC task aborted: {err}"),
+                }
+                Some(child.wait().await.context("waiting for the nvim process")?)
+            }
         };
 
-        drop(nvim);
-        match io_result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) if err.is_channel_closed() => {}
-            Ok(Err(err)) => log::warn!("RPC loop ended with an error: {err}"),
-            Err(err) => log::warn!("RPC task aborted: {err}"),
-        }
-        let status = child.wait().await.context("waiting for the nvim process")?;
-        let Some(NextServer::Restart(addr)) = next else {
-            if let Some(server) = first_server.take() {
-                server.close().await;
+        match step {
+            Step::Finish { close_first, .. } => {
+                if close_first && let Some(server) = first_server.take() {
+                    server.close().await;
+                }
+                return Ok(match status {
+                    Some(status) => format!("nvim exited ({status})"),
+                    None => "left the server, which keeps running".into(),
+                });
             }
-            return Ok(format!("nvim exited ({status})"));
-        };
-        cmd = launch::bridge_command(launch, &addr)
-            .context(":restart: cannot write the bridge script")?;
-        bridged = true;
-        tie_to_gui = true;
-        let _ = proxy.send_event(UserEvent::NvimReattached);
+            Step::Attach { via, addr, .. } => {
+                cmd = launch::bridge_command(launch, &addr)
+                    .with_context(|| format!("{via}: cannot write the bridge script"))?;
+                let _ = proxy.send_event(UserEvent::NvimReattached);
+            }
+        }
     }
 }
 

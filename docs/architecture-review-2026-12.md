@@ -24,7 +24,7 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | 3 | One image residency module | Strong | done (grid images; preview textures not yet) |
 | 4 | Pointer routing out of App | Strong | done |
 | 5 | Frame plan separate from GPU submission | Worth exploring | not started |
-| 6 | Server lifecycle behind a port | Worth exploring | not started |
+| 6 | Server lifecycle behind a port | Worth exploring | done (pure machine; no port) |
 | 7 | Desktop-shell seam for platform behaviour | Speculative | not started |
 
 Update this table as candidates are taken, rejected or done. If a candidate is rejected for a reason a future review would need to know, record it as an ADR in `docs/adr/`.
@@ -185,6 +185,14 @@ None of these need a GPU.
 - connect, connect back, close the window → the first server gets SIGTERM
 - restart, then leave → untie and keep it running
 
+**Outcome:** `nvim/lifecycle.rs` holds `Lifecycle`, a pure machine that `session.rs` drives. The three booleans became `Via` (`Start`, `Restart` or `Connect`: how the window reached its server) and `first_kept`.
+- It answers `ties()` (exit with nvright's process, or with the last UI) and `leave_on_quit()` for the server just attached. `ended(Ended)` returns a `Step`: `Attach { release, via, addr }` or `Finish { release, close_first }`. `Ended` is `Left` or `Closed(next server)`.
+- `Release` says what happens to the server being left: `Untie` (drop the exit-with-GUI hook and disconnect, so it keeps running), `Keep` (the first server after `:connect`) or `Reap` (wait for its process).
+- The session loop starts processes, runs the I/O and carries out each step. It no longer decides anything, and the `unreachable!` for a `:connect` wake without an address is gone.
+- No `ServerConn` port was added. The decisions are all in the machine, so the scenario tests need no fake connection, and the remaining loop is I/O only. A port would have one real adapter, which makes it a hypothetical seam.
+- `NvimReattached` was already the single reset call in App, so it was left as it is.
+- Tests in `nvim::lifecycle::tests` are scenario tables: quitting the first server waits for it; `:connect` keeps the first server and closing the window stops it (the orphaned-server bug, 916c7f2); connecting back to the first server and closing still stops it; `:restart` ties each new server to the window; `:restart` then `:connect` unties that server and leaves it running; a connected server that quits still stops the first; restarting a connected server keeps the first until the end; the first server is kept only once.
+
 ## 7. Desktop-shell seam for platform behaviour (Speculative)
 
 **Files:**
@@ -211,6 +219,7 @@ There is no `GLOSSARY.md` yet. These terms come from the code; promote them when
 - **session / server / bridge**: the nvim process the window is attached to. `:restart` and `:connect` hand off to a new server through the bridge.
 - **first server**: the server this window started. It is kept after `:connect` (`KeptServer`).
 - **handoff / detached**: the state shared between the handler and the session loop during `:connect`.
+- **lifecycle / via / release**: `Lifecycle` decides what happens to each server. *Via* is how the window reached its server; a *release* is what happens to a server the window leaves (untie, keep or reap).
 - **nvim-side Lua**: code installed by `install_lua`. It calls back through `nvright_*` notifications.
 - **preview / panel**: the markdown preview pane on the right.
 - **kitty graphics**: snacks.image pictures sent through the kitty protocol and fitted to cell boxes (`FitKey`, `Fitted`).
