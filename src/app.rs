@@ -26,6 +26,7 @@ use crate::kitty::{FitKey, Fitted, Kitty};
 use crate::preview::{LinkTarget, Preview, PreviewEvent, PreviewMsg};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
+use crate::settings::Effect;
 use crate::vsync::VSync;
 use crate::window_state::WindowState;
 
@@ -399,8 +400,8 @@ impl App {
                         let mut map = vec![
                             ("name".into(), o.name.into()),
                             ("kind".into(), kind.into()),
-                            ("value".into(), self.config.get(o.name).unwrap_or_default().into()),
-                            ("live".into(), o.live.into()),
+                            ("value".into(), o.get(&self.config).into()),
+                            ("live".into(), o.live().into()),
                             ("help".into(), o.help.into()),
                         ];
                         if let Some(choices) = choices.filter(|c| !c.is_empty()) {
@@ -442,62 +443,76 @@ impl App {
         }
         let mut config = self.config.clone();
         if value.is_empty() {
-            config.reset(name);
+            opt.reset(&mut config);
         } else {
-            config.set_value(name, &value)?;
+            opt.set(&mut config, &value)?;
         }
-        let shown = config.get(name).unwrap_or_default();
+        let shown = opt.get(&config);
         if let Some(file) = &config.file {
             let saved = if value.is_empty() { "" } else { &shown };
             crate::settings::save(file, opt, saved)?;
         }
         self.config = config;
-        if !opt.live {
+        self.apply_option(opt.effect);
+        if !opt.live() {
             return Ok(format!("{name} = {shown}, restart nvright to apply"));
+        }
+        if opt.effect == Effect::Blur && self.config.opacity >= 1.0 {
+            return Ok(format!("{name} = {shown}, but it needs opacity < 1"));
+        }
+        Ok(format!("{name} = {shown}"))
+    }
+
+    // Brings the window up to date after an option changed in `self.config`.
+    fn apply_option(&mut self, effect: Effect) {
+        if effect == Effect::Restart {
+            return;
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.apply_config(&self.config);
         }
-        match name {
-            "font" | "font-size" | "font-weight" | "hinting" => self.refresh_font(),
-            "background-image" => {
+        match effect {
+            Effect::Restart | Effect::Renderer => {}
+            Effect::Font => self.refresh_font(),
+            Effect::Wallpaper => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.clear_wallpaper();
                 }
                 self.load_wallpaper();
             }
-            "blur" if self.config.opacity >= 1.0 => {
-                return Ok(format!("{name} = {shown}, but it needs opacity < 1"));
-            }
-            "blur" => {
-                if let Some(window) = &self.window {
+            Effect::Blur => {
+                if let Some(window) = &self.window
+                    && self.config.opacity < 1.0
+                {
                     crate::window_state::set_blur(window, self.config.blur);
                 }
             }
-            "preview-width" if self.preview.open => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_panel(self.config.preview_width);
-                }
-                self.sync_grid_size();
-                self.refresh_preview();
-            }
-            "preview-font" | "preview-font-size" => self.refresh_preview(),
-            "ime" => self.update_ime(),
-            "titlebar-colors" => self.update_titlebar(),
-            "system-background" => self.send_appearance(),
-            #[cfg(target_os = "macos")]
-            "option-as-alt" => {
-                use winit::platform::macos::WindowExtMacOS;
-                if let Some(window) = &self.window {
-                    window.set_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+            Effect::PanelWidth => {
+                if self.preview.open {
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_panel(self.config.preview_width);
+                    }
+                    self.sync_grid_size();
+                    self.refresh_preview();
                 }
             }
-            _ => {}
+            Effect::Preview => self.refresh_preview(),
+            Effect::Ime => self.update_ime(),
+            Effect::Titlebar => self.update_titlebar(),
+            Effect::Appearance => self.send_appearance(),
+            Effect::OptionAsAlt => {
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::platform::macos::WindowExtMacOS;
+                    if let Some(window) = &self.window {
+                        window.set_option_as_alt(mac_option_as_alt(self.config.option_as_alt));
+                    }
+                }
+            }
         }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
-        Ok(format!("{name} = {shown}"))
     }
 
     fn font_request(&self) -> FontRequest {
