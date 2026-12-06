@@ -27,6 +27,8 @@ The rule for seams: one adapter makes a hypothetical seam, two adapters make a r
 | 6 | Server lifecycle behind a port | Worth exploring | done (pure machine; no port) |
 | 7 | Desktop-shell seam for platform behaviour | Speculative | done for app.rs/main.rs (pure rules; no recording adapter) |
 
+A [second review](architecture-review-2026-12-b.md) at `d00611c` continues this one: candidates 8–13, and new evidence for 5.
+
 Update this table as candidates are taken, rejected or done. If a candidate is rejected for a reason a future review would need to know, record it as an ADR in `docs/adr/`.
 
 ## Overall finding
