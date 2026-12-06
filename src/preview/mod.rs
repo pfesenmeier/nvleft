@@ -10,7 +10,7 @@ use cosmic_text::FontSystem;
 use cosmic_text::fontdb::Database;
 use rmpv::Value;
 
-use layout::{Document, ImageSize, Params, Theme};
+use layout::{Document, Params, Theme};
 use parse::Highlight;
 
 pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
@@ -43,7 +43,12 @@ pub enum PreviewEvent {
 #[derive(Debug)]
 pub enum PreviewMsg {
     Laid(u64, Arc<Document>),
-    Image(String, Result<Arc<ImageData>, String>),
+    // The bytes of image `url` of the document with image epoch `epoch`.
+    Downloaded {
+        epoch: u64,
+        url: String,
+        bytes: Result<Vec<u8>, String>,
+    },
 }
 
 #[derive(Debug)]
@@ -142,17 +147,12 @@ pub struct Preview {
     pub view: (u32, u32, u32),
     pub doc: Option<Arc<Document>>,
     pub manual_scroll: Option<f32>,
-    pub images: HashMap<String, Arc<ImageData>>,
+    // Changes when the document's images are another document's.
     pub image_epoch: u64,
-    image_sizes: HashMap<String, ImageSize>,
-    requested_images: Vec<String>,
-    loading: Vec<String>,
-    fit: (u32, f32),
     generation: u64,
     last_job: Option<(Arc<str>, Params)>,
     sink: Sink,
     worker: Option<Sender<Job>>,
-    loader: Option<Sender<LoadRequest>>,
     fonts: Option<Arc<Database>>,
 }
 
@@ -160,14 +160,6 @@ pub struct Preview {
 pub enum ImageSource {
     File(PathBuf),
     Web(String),
-}
-
-struct LoadRequest {
-    url: String,
-    source: ImageSource,
-    max_width: u32,
-    scale: f32,
-    fonts: Option<Arc<Database>>,
 }
 
 impl Preview {
@@ -182,28 +174,23 @@ impl Preview {
             view: (1, 1, 1),
             doc: None,
             manual_scroll: None,
-            images: HashMap::new(),
             image_epoch: 0,
-            image_sizes: HashMap::new(),
-            requested_images: Vec::new(),
-            loading: Vec::new(),
-            fit: (0, 1.0),
             generation: 0,
             last_job: None,
             sink,
             worker: None,
-            loader: None,
             fonts: None,
         }
     }
 
     pub fn reset(&mut self) {
         let sink = self.sink.clone();
-        let (worker, loader, fonts) = (self.worker.take(), self.loader.take(), self.fonts.take());
+        let (worker, fonts) = (self.worker.take(), self.fonts.take());
+        let epoch = self.image_epoch + 1;
         *self = Self::new(sink);
         self.worker = worker;
-        self.loader = loader;
         self.fonts = fonts;
+        self.image_epoch = epoch;
     }
 
     pub fn apply(&mut self, event: PreviewEvent) -> bool {
@@ -211,9 +198,6 @@ impl Preview {
             PreviewEvent::Open(open) => {
                 let changed = open != self.open;
                 self.open = open;
-                if !open {
-                    self.images.clear();
-                }
                 changed
             }
             PreviewEvent::Text {
@@ -223,11 +207,7 @@ impl Preview {
                 highlights,
             } => {
                 if path != self.path {
-                    self.images.clear();
                     self.image_epoch += 1;
-                    self.image_sizes.clear();
-                    self.requested_images.clear();
-                    self.loading.clear();
                     self.manual_scroll = None;
                 }
                 self.path = path;
@@ -279,15 +259,12 @@ impl Preview {
         }
     }
 
-    pub fn request_layout(
-        &mut self,
-        mut params: Params,
-        fonts: impl FnOnce() -> (String, Database),
-    ) {
+    // Lays the document out on the worker, unless it already was with `params`.
+    // `params.images` holds the sizes of the images loaded so far.
+    pub fn request_layout(&mut self, params: Params, fonts: impl FnOnce() -> (String, Database)) {
         let Some(text) = self.text.clone().filter(|_| self.open) else {
             return;
         };
-        params.images = self.image_sizes.clone();
         if self
             .last_job
             .as_ref()
@@ -322,86 +299,39 @@ impl Preview {
         }
     }
 
-    pub fn laid(
-        &mut self,
-        generation: u64,
-        doc: Arc<Document>,
-        max_width: u32,
-        scale: f32,
-    ) -> bool {
+    pub fn laid(&mut self, generation: u64, doc: Arc<Document>) -> bool {
         if generation != self.generation {
             return false;
-        }
-        self.fit = (max_width, scale);
-        for url in &doc.missing_images {
-            if !self.requested_images.contains(url) {
-                self.requested_images.push(url.clone());
-                self.request(url);
-            }
         }
         self.doc = Some(doc);
         true
     }
 
-    pub fn reload(&mut self, urls: Vec<String>) {
-        // log::info!("reload {urls:?} open={}", self.open);
-        for url in urls {
-            if !self.open || self.images.contains_key(&url) || self.loading.contains(&url) {
-                continue;
-            }
-            self.request(&url);
-        }
+    // Where image `url` of the document comes from.
+    pub fn image_source(&self, url: &str) -> Option<ImageSource> {
+        resolve_image(&self.path, url, &self.distro)
     }
 
-    pub fn uploaded(&mut self, urls: Vec<String>) {
-        // if !urls.is_empty() { log::info!("uploaded {urls:?}"); }
-        for url in urls {
-            self.images.remove(&url);
-        }
+    // The fonts for text in SVG images, once the layout worker runs.
+    pub fn svg_fonts(&self) -> Option<Arc<Database>> {
+        self.fonts.clone()
     }
 
-    fn request(&mut self, url: &str) {
-        let Some(source) = resolve_image(&self.path, url, &self.distro) else {
-            log::info!("preview: unsupported image: {url}");
-            self.image_sizes.insert(url.to_string(), ImageSize::Failed);
-            return;
-        };
-        self.loading.push(url.to_string());
-        let request = LoadRequest {
-            url: url.to_string(),
-            source,
-            max_width: self.fit.0,
-            scale: self.fit.1,
-            fonts: self.fonts.clone(),
-        };
-        if matches!(request.source, ImageSource::Web(_)) {
-            let sink = self.sink.clone();
-            let spawned = std::thread::Builder::new()
-                .name("download".into())
-                .spawn(move || load(request, &sink));
-            if let Err(err) = spawned {
-                log::error!("preview: download not started: {err}");
-            }
-        } else {
-            let loader = self
-                .loader
-                .get_or_insert_with(|| spawn_loader(self.sink.clone()));
-            let _ = loader.send(request);
-        }
-    }
-
-    pub fn image_loaded(&mut self, url: String, result: Result<Arc<ImageData>, String>) {
-        self.loading.retain(|u| *u != url);
-        match result {
-            Ok(data) => {
-                let (w, h) = data.natural;
-                self.image_sizes.insert(url.clone(), ImageSize::Ready(w, h));
-                self.images.insert(url, data);
-            }
-            Err(err) => {
-                log::warn!("preview: image {url} not loaded: {err}");
-                self.image_sizes.insert(url, ImageSize::Failed);
-            }
+    // Downloads image `url` from `web` on a thread of its own, and hands the
+    // bytes back as `PreviewMsg::Downloaded`.
+    pub fn download(&self, url: String, web: String) {
+        let sink = self.sink.clone();
+        let epoch = self.image_epoch;
+        let spawned = std::thread::Builder::new()
+            .name("download".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let bytes = download(&web);
+                log::debug!("preview: {url} downloaded in {:?}", started.elapsed());
+                sink(PreviewMsg::Downloaded { epoch, url, bytes });
+            });
+        if let Err(err) = spawned {
+            log::error!("preview: download not started: {err}");
         }
     }
 
@@ -475,77 +405,29 @@ fn worker(locale: String, db: Database, rx: Receiver<Job>, sink: Sink) {
     }
 }
 
-fn spawn_loader(sink: Sink) -> Sender<LoadRequest> {
-    let (tx, rx) = channel::<LoadRequest>();
-    let spawned = std::thread::Builder::new()
-        .name("images".into())
-        .spawn(move || {
-            while let Ok(request) = rx.recv() {
-                load(request, &sink);
-            }
-        });
-    if let Err(err) = spawned {
-        log::error!("preview: image thread not started: {err}");
-    }
-    tx
-}
-
-fn load(request: LoadRequest, sink: &Sink) {
-    let started = std::time::Instant::now();
-    let result = read_source(&request.source).and_then(|bytes| {
-        decode_image(
-            &bytes,
-            request.max_width,
-            request.scale,
-            request.fonts.as_ref(),
-        )
-    });
-    match &result {
-        Ok(img) => log::debug!(
-            "preview: {} loaded in {:?} ({}x{} → {}x{})",
-            request.url,
-            started.elapsed(),
-            img.natural.0,
-            img.natural.1,
-            img.width,
-            img.height
-        ),
-        Err(err) => log::debug!("preview: {}: {err}", request.url),
-    }
-    sink(PreviewMsg::Image(request.url, result.map(Arc::new)));
-}
-
 const MAX_DOWNLOAD: u64 = 20 << 20;
 
-fn read_source(source: &ImageSource) -> Result<Vec<u8>, String> {
-    match source {
-        ImageSource::File(path) => {
-            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
-        }
-        ImageSource::Web(url) => {
-            let mut cmd =
-                std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-            cmd.args(["-sSfL", "--max-time", "20", "--max-filesize"])
-                .arg(MAX_DOWNLOAD.to_string())
-                .arg("--")
-                .arg(url)
-                .stdin(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "curl: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Ok(out.stdout)
-        }
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    cmd.args(["-sSfL", "--max-time", "20", "--max-filesize"])
+        .arg(MAX_DOWNLOAD.to_string())
+        .arg("--")
+        .arg(url)
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
 }
 
 fn is_svg(bytes: &[u8]) -> bool {

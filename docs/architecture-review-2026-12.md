@@ -120,7 +120,9 @@ None of these need a GPU.
 - The atlas keys pictures by `Weak<Fitted>`, so a picture the store drops is evicted on the next revision change (`drop_dead_images`), with no forget call.
 - `kitty::Kitty` is now only the protocol. `feed` returns the loads it found, and decoding and fitting moved to `images.rs`.
 - Tests are in `images::tests`: fitting is requested once; a forgotten image is never drawn, and its late fit is dropped; the atlas lets go of forgotten pictures; moving a ui.img picture keeps its fit; reattaching drops everything. `kitty::tests::transmissions_become_loads` covers the protocol side.
-- Not done: preview textures still use their own pull protocol (`take_wanted` / `take_uploaded`). Their decoded data is owned by `Preview` and their textures by the renderer's image pipeline, not by the atlas. Folding them into the store is a separate step.
+- Preview images went into the store in a second step, so the `take_wanted` / `take_uploaded` handoff and `Preview`'s own loader thread are gone. `Preview` only lays out, resolves an image's url (`image_source`) and downloads web images (`PreviewMsg::Downloaded`). App feeds the store: `want_preview` once per url, then `load_preview` with the bytes or `fail_preview`, and `clear_preview` when the document changes or the preview closes. The worker reports each picture's natural size (`Done::Loaded`), and `preview_sizes()` supplies the layout's `Params::images`.
+- The renderer asks `preview(url, w, h)` for the fit of each visible picture's box. While a new size is on its way, the lookup returns an older fit to stretch, so resizing doesn't flash. `end_frame()` then drops the fits that a drawn fit replaced. Preview fits don't change the revision, because they are not drawn in rows. Their textures stay in the image pipeline, not in the atlas, and are keyed by `Weak<Fitted>`, so a texture goes when the store drops its fit. Textures for pictures that are off screen are dropped after 2s, and coming back re-uploads them from the store without decoding again. A picture is decoded once per document, at full size, with SVGs drawn at 2x using the preview's fonts (`set_fonts`).
+- Preview tests are in `images::tests` as well: sizes are reported, preview fits don't rebuild rows, a resized picture stretches its old fit until the new one replaces it, a picture drawn at two sizes keeps both fits, and clearing forgets everything.
 
 ## 4. Pointer routing out of App (Strong)
 
@@ -224,7 +226,7 @@ There is no `GLOSSARY.md` yet. These terms come from the code; promote them when
 - **preview / panel**: the markdown preview pane on the right.
 - **kitty graphics**: snacks.image pictures sent through the kitty protocol and fitted to cell boxes (`FitKey`, `Fitted`).
 - **ui.img**: images from Neovim 0.13's `vim.ui.img`.
-- **image store / serial / fit**: `ImageStore` owns grid images. A *serial* names one loaded picture. A *fit* is that picture scaled to a box of pixels (`FitKey` = serial, width, height).
+- **image store / serial / fit**: `ImageStore` owns grid images and the preview's images. A *serial* names one loaded picture. A *fit* is that picture scaled to a box of pixels (`FitKey` = serial, width, height).
 - **wallpaper**: the background image under the text.
 - **jump list / recent**: recent files in the OS jump list or Dock.
 - **extension**: an entry in `nvim::ext::ALL`, nvim-side Lua plus the decoding of what it sends.
