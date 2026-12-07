@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,13 +23,14 @@ use crate::images::{Done, ImageStore};
 use crate::input::{self, Mods};
 use crate::latency::Latency;
 use crate::links::Link;
+use crate::markdown::{self, DocKey, Engine, Look};
+use crate::mdwin::MarkdownWindows;
 use crate::nvim::redraw::RedrawEvent;
 use crate::nvim::{NvimCommand, NvimEvent};
 use crate::pacing::Pacing;
 use crate::platform;
 use crate::pointer::{self, Intent, Pointer};
-use crate::preview::PreviewMsg;
-use crate::preview::pane::{self, Look, Pane};
+use crate::preview::pane::{self, Pane};
 use crate::renderer::Renderer;
 use crate::renderer::font::FontRequest;
 use crate::reveal::{self, Reveal};
@@ -50,7 +52,8 @@ pub enum UserEvent {
     Nvim(NvimEvent),
     #[cfg_attr(not(windows), allow(dead_code))]
     Snapshot(u64),
-    PreviewMsg(PreviewMsg),
+    // A layout or a download from the Markdown core.
+    Markdown(markdown::Msg),
     Images(Done),
     JumpListRemoved(Vec<String>),
     Wallpaper(Result<image::RgbaImage, String>),
@@ -83,6 +86,8 @@ pub struct App {
     place: Option<WindowState>,
     zoom: f32,
     pane: Pane,
+    // Neovim windows drawn as Markdown.
+    windows: MarkdownWindows,
     images: ImageStore,
     session: Session,
     pacing: Pacing,
@@ -128,6 +133,10 @@ struct Session {
     cell: Synced<CellSize>,
     // The error count on the badge, to draw attention when it rises.
     errors: u64,
+    // Whether LSP hover is drawn as Markdown, as nvim has been told.
+    hover: Synced<bool>,
+    // The colours of Markdown documents, from the colorscheme.
+    markdown_colors: HashMap<String, u32>,
 }
 
 const DROP: &str = r#"
@@ -177,13 +186,12 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         let latency = config.latency.then(Latency::default);
-        let preview_proxy = proxy.clone();
-        let pane = Pane::new(
-            Arc::new(move |msg| {
-                let _ = preview_proxy.send_event(UserEvent::PreviewMsg(msg));
-            }),
-            config.preview_width,
-        );
+        let markdown_proxy = proxy.clone();
+        let engine = Engine::new(Arc::new(move |msg| {
+            let _ = markdown_proxy.send_event(UserEvent::Markdown(msg));
+        }));
+        let pane = Pane::new(engine.clone(), config.preview_width);
+        let windows = MarkdownWindows::new(engine);
         let images_proxy = proxy.clone();
         let images = ImageStore::spawn(move |done| {
             let _ = images_proxy.send_event(UserEvent::Images(done));
@@ -217,6 +225,7 @@ impl App {
             place: None,
             zoom: 1.0,
             pane,
+            windows,
             images,
             session: Session::default(),
             pacing: Pacing::default(),
@@ -501,7 +510,13 @@ impl App {
                 vec![cell.width.into(), cell.height.into()],
             ));
         }
-        self.update_preview();
+        if let Some(on) = self.session.hover.update(self.config.markdown_hover) {
+            self.send(NvimCommand::Lua(
+                crate::mdwin::SET_HOVER.into(),
+                vec![on.into()],
+            ));
+        }
+        self.update_markdown(geometry.cell);
         self.update_titlebar();
         self.update_ime();
         if font_changed {
@@ -509,18 +524,19 @@ impl App {
         }
     }
 
-    // Tells the preview pane how its text looks now, and lets it lay the
-    // document out again if that or anything else it depends on changed.
-    fn update_preview(&mut self) {
+    // Tells the preview pane and the Markdown windows how their text looks
+    // now, and lets them lay their documents out again if that or anything
+    // else they depend on changed.
+    fn update_markdown(&mut self, cell: crate::geometry::CellSize) {
         let Some(renderer) = &self.renderer else {
             return;
         };
-        if !self.pane.is_open() {
+        if !self.pane.is_open() && self.windows.is_empty() {
             return;
         }
         let scale = renderer.scale() as f32;
         let defaults = self.session.state.hl.defaults();
-        self.pane.set_look(Look {
+        let look = Look {
             scale: scale * self.zoom,
             size: match self.config.preview_font_size {
                 Some(pt) => (pt * crate::renderer::font::PX_PER_PT * scale * self.zoom).round(),
@@ -530,10 +546,17 @@ impl App {
                 .or_else(|| platform::PREVIEW_FONT.map(str::to_string)),
             mono: renderer.mono_family(),
             hinting: self.config.hinting,
-            fg: defaults.fg,
-            bg: defaults.bg,
-        });
-        self.pane.layout(&self.images, || renderer.font_db());
+            theme: markdown::theme(&self.session.markdown_colors, defaults.fg, defaults.bg),
+        };
+        if self.pane.is_open() {
+            self.pane.set_look(look.clone());
+            self.pane.layout(&self.images, || renderer.font_db());
+        }
+        if !self.windows.is_empty() {
+            self.windows.set_look(look);
+            let state = &self.session.state;
+            (self.windows).layout(state, cell, &mut self.images, || renderer.font_db());
+        }
     }
 
     fn on_pane(&mut self, effects: Vec<pane::Effect>) {
@@ -562,6 +585,17 @@ impl App {
             NvimEvent::Preview(event) => {
                 let effects = self.pane.on_nvim(event, &mut self.images);
                 self.on_pane(effects);
+            }
+            NvimEvent::MarkdownTheme(colors) => {
+                self.session.markdown_colors = colors;
+                self.reconcile();
+                self.request_redraw();
+            }
+            NvimEvent::MarkdownWindow(event) => {
+                if self.windows.on_nvim(event, &mut self.images) {
+                    self.reconcile();
+                    self.request_redraw();
+                }
             }
             NvimEvent::Kitty(event) => {
                 if self.images.on_kitty(event) {
@@ -928,6 +962,7 @@ impl App {
                 text_px: renderer.text_size_px(),
                 doc: self.pane.doc(),
             },
+            docs: self.windows.hits(&session.state, geometry.cell),
         };
         for intent in event(&mut session.pointer, &layout) {
             self.carry_out(intent);
@@ -956,6 +991,16 @@ impl App {
                 vec![win.into(), top.into()],
             )),
             Intent::FollowLink { grid, link } => self.follow(grid, link),
+            Intent::FollowDocLink { win, url } => match markdown::link_target(&url) {
+                markdown::LinkTarget::Web(url) => self.desktop.open_url(&url),
+                markdown::LinkTarget::File(path) => self.send(NvimCommand::Lua(
+                    crate::mdwin::OPEN_FILE.into(),
+                    vec![win.into(), path.into()],
+                )),
+                markdown::LinkTarget::Anchor(_) | markdown::LinkTarget::Unsupported => {
+                    log::info!("mdwin: link not followed: {url}")
+                }
+            },
             Intent::PreviewClick { x, y } => {
                 let effects = self.pane.click(x, y);
                 self.on_pane(effects);
@@ -1189,12 +1234,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let duration = Duration::from_millis(self.config.scroll_animation_ms);
                 let scrolling = self.pane.tick(Instant::now(), duration);
                 let session = &mut self.session;
+                let mut docs = self.windows.paints(&session.state, renderer.cell_size());
+                docs.extend(self.pane.paint());
                 let result = renderer.render(crate::renderer::Scene {
                     editor: &session.state,
                     overlays: &session.overlays,
                     changes: std::mem::take(&mut session.unrendered),
                     images: &self.images,
-                    pane: self.pane.paint(),
+                    docs,
                     bar_highlight: session.pointer.bar_highlight(),
                 });
                 self.pacing.animating = renderer.animating() || scrolling;
@@ -1253,6 +1300,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.reset_animations();
                 }
+                self.windows.reset(&mut self.images);
                 let effects = self.pane.reset(&mut self.images);
                 self.on_pane(effects);
             }
@@ -1284,10 +1332,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::JumpListRemoved(removed) => self.desktop.forget_recent(&removed),
-            UserEvent::PreviewMsg(msg) => {
-                let effects = self.pane.on_msg(msg, &mut self.images);
-                self.on_pane(effects);
-            }
+            UserEvent::Markdown(msg) => match msg.key() {
+                DocKey::Pane => {
+                    let effects = self.pane.on_msg(msg, &mut self.images);
+                    self.on_pane(effects);
+                }
+                DocKey::Window(_) => {
+                    if self.windows.on_msg(msg, &mut self.images) {
+                        // A failed image changes the sizes a layout uses.
+                        self.reconcile();
+                        self.request_redraw();
+                    }
+                }
+            },
             UserEvent::Open(requests) => self.on_open(requests),
             UserEvent::Menu(action) => self.on_menu(action),
             UserEvent::Quit => self.quit(event_loop),

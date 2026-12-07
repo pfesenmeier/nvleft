@@ -14,6 +14,8 @@ mod jumplist;
 mod kitty;
 mod latency;
 mod links;
+mod markdown;
+mod mdwin;
 mod nvim;
 mod os_events;
 mod pacing;

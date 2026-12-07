@@ -9,7 +9,7 @@
 // fitted picture is enough to evict it from the GPU atlas, which only holds weak
 // references.
 //
-// Preview images are keyed by url. Their natural size comes back from the
+// Markdown images are keyed by document and url. Their natural size comes back from the
 // worker, for layout. While a preview image waits for a fit at a new size, the
 // lookup hands out an older fit of it to stretch, and once the new fit is drawn
 // the older one is dropped.
@@ -24,7 +24,8 @@ use image::RgbaImage;
 use image::imageops::FilterType;
 
 use crate::kitty::{self, Kitty, Placements, Source};
-use crate::preview::layout::ImageSize;
+use crate::markdown::DocKey;
+use crate::markdown::layout::ImageSize;
 use crate::ui_img::{self, UiImage};
 
 // The largest box a grid picture is fitted to.
@@ -86,7 +87,7 @@ pub struct ImageStore {
     placements: Placements,
     kitty_ids: HashMap<u32, Serial>,
     ui: BTreeMap<u32, UiImage>,
-    preview: HashMap<String, PreviewImage>,
+    preview: HashMap<(DocKey, String), PreviewImage>,
     next: Serial,
     // None while a fit is on its way, or for a box too large to fit to.
     fits: RefCell<HashMap<FitKey, Option<Arc<Fitted>>>>,
@@ -214,7 +215,7 @@ impl ImageStore {
 
     // Returns whether a preview image changed size, and needs a new layout.
     fn loaded(&mut self, serial: Serial, result: Result<(u32, u32), String>) -> bool {
-        let Some((url, img)) = self
+        let Some(((_, url), img)) = self
             .preview
             .iter_mut()
             .find(|(_, img)| img.serial == Some(serial))
@@ -248,55 +249,62 @@ impl ImageStore {
     // Asks for preview image `url`, once. Returns whether this is the first
     // time: the caller then gives its bytes to `load_preview` or calls
     // `fail_preview`.
-    pub fn want_preview(&mut self, url: &str) -> bool {
-        if self.preview.contains_key(url) {
+    pub fn want_preview(&mut self, doc: DocKey, url: &str) -> bool {
+        let key = (doc, url.to_string());
+        if self.preview.contains_key(&key) {
             return false;
         }
-        self.preview
-            .insert(url.to_string(), PreviewImage::default());
+        self.preview.insert(key, PreviewImage::default());
         true
     }
 
     // The bytes of a preview image that was wanted.
-    pub fn load_preview(&mut self, url: &str, source: Source) {
+    pub fn load_preview(&mut self, doc: DocKey, url: &str, source: Source) {
+        let key = (doc, url.to_string());
         if !self
             .preview
-            .get(url)
+            .get(&key)
             .is_some_and(|img| img.serial.is_none())
         {
             return;
         }
         let serial = self.load(source);
-        if let Some(img) = self.preview.get_mut(url) {
+        if let Some(img) = self.preview.get_mut(&key) {
             img.serial = Some(serial);
         }
     }
 
     // A preview image that was wanted and that has no bytes.
-    pub fn fail_preview(&mut self, url: &str) {
-        if let Some(img) = self.preview.get_mut(url) {
+    pub fn fail_preview(&mut self, doc: DocKey, url: &str) {
+        if let Some(img) = self.preview.get_mut(&(doc, url.to_string())) {
             img.size = Some(ImageSize::Failed);
         }
     }
 
-    // Forgets the preview images, for another document or a closed preview.
-    pub fn clear_preview(&mut self) {
-        let serials: Vec<Serial> = self
-            .preview
-            .drain()
-            .filter_map(|(_, img)| img.serial)
-            .collect();
+    // Forgets the images of document `doc`, for another file or a closed
+    // document.
+    pub fn clear_preview(&mut self, doc: DocKey) {
+        let mut serials = Vec::new();
+        self.preview.retain(|(d, _), img| {
+            if *d != doc {
+                return true;
+            }
+            serials.extend(img.serial);
+            false
+        });
+        let used = self.preview_used.get_mut();
+        used.retain(|key| !serials.contains(&key.0));
         for serial in serials {
             self.forget(serial);
         }
-        self.preview_used.get_mut().clear();
     }
 
-    // The sizes of the preview images known so far, for layout.
-    pub fn preview_sizes(&self) -> HashMap<String, ImageSize> {
+    // The sizes of document `doc`'s images known so far, for layout.
+    pub fn preview_sizes(&self, doc: DocKey) -> HashMap<String, ImageSize> {
         self.preview
             .iter()
-            .filter_map(|(url, img)| Some((url.clone(), img.size?)))
+            .filter(|((d, _), _)| *d == doc)
+            .filter_map(|((_, url), img)| Some((url.clone(), img.size?)))
             .collect()
     }
 
@@ -313,8 +321,8 @@ impl ImageStore {
 
     // Preview image `url` for a box of `w` x `h` pixels: the fit for that box,
     // or while it is on its way, an older fit to stretch. The bool tells which.
-    pub fn preview(&self, url: &str, w: u32, h: u32) -> Option<(Arc<Fitted>, bool)> {
-        let img = self.preview.get(url)?;
+    pub fn preview(&self, doc: DocKey, url: &str, w: u32, h: u32) -> Option<(Arc<Fitted>, bool)> {
+        let img = self.preview.get(&(doc, url.to_string()))?;
         let serial = img
             .serial
             .filter(|_| matches!(img.size, Some(ImageSize::Ready(..))))?;
@@ -483,7 +491,7 @@ fn decode(
         }
         Source::Data(bytes) => bytes,
     };
-    let image = crate::preview::decode_image(&bytes, 0, 2.0, fonts)?;
+    let image = crate::markdown::decode_image(&bytes, 0, 2.0, fonts)?;
     let rgba = RgbaImage::from_raw(image.width, image.height, image.rgba)
         .ok_or_else(|| "bad image buffer".to_string())?;
     Ok((image.natural, rgba))
@@ -513,6 +521,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+
+    const P: DocKey = DocKey::Pane;
     use crate::ui_img::{Event as UiEvent, Opts};
 
     const CELL: (u32, u32) = (10, 20);
@@ -669,9 +679,9 @@ mod tests {
 
     // Wants preview image `url`, loads it and reports it decoded.
     fn load_preview(store: &mut ImageStore, jobs: &RefCell<Vec<Job>>, url: &str) -> Serial {
-        assert!(store.want_preview(url));
-        assert!(!store.want_preview(url), "asked for once");
-        store.load_preview(url, Source::Data(vec![1, 2, 3]));
+        assert!(store.want_preview(P, url));
+        assert!(!store.want_preview(P, url), "asked for once");
+        store.load_preview(P, url, Source::Data(vec![1, 2, 3]));
         let serial = jobs
             .borrow()
             .iter()
@@ -681,7 +691,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(store.preview(url, 10, 10).is_none(), "no size yet");
+        assert!(store.preview(P, url, 10, 10).is_none(), "no size yet");
         assert!(store.done(Done::Loaded(serial, Ok((40, 20)))));
         serial
     }
@@ -690,10 +700,10 @@ mod tests {
     fn preview_images_report_their_size() {
         let (mut store, jobs) = store();
         load_preview(&mut store, &jobs, "a.png");
-        assert!(store.want_preview("b.png"));
-        store.fail_preview("b.png");
-        assert!(store.want_preview("c.png"));
-        let sizes = store.preview_sizes();
+        assert!(store.want_preview(P, "b.png"));
+        store.fail_preview(P, "b.png");
+        assert!(store.want_preview(P, "c.png"));
+        let sizes = store.preview_sizes(P);
         assert_eq!(sizes.get("a.png"), Some(&ImageSize::Ready(40, 20)));
         assert_eq!(sizes.get("b.png"), Some(&ImageSize::Failed));
         assert_eq!(sizes.get("c.png"), None, "still on its way");
@@ -703,25 +713,25 @@ mod tests {
     fn preview_fits_do_not_rebuild_rows() {
         let (mut store, jobs) = store();
         load_preview(&mut store, &jobs, "a.png");
-        assert!(store.preview("a.png", 80, 40).is_none());
+        assert!(store.preview(P, "a.png", 80, 40).is_none());
         let before = store.revision();
         assert!(store.done(Done::Fitted(fits(&jobs)[0], picture())));
         assert_eq!(store.revision(), before);
-        assert!(matches!(store.preview("a.png", 80, 40), Some((_, true))));
+        assert!(matches!(store.preview(P, "a.png", 80, 40), Some((_, true))));
     }
 
     #[test]
     fn a_resized_preview_image_stretches_its_old_fit() {
         let (mut store, jobs) = store();
         load_preview(&mut store, &jobs, "a.png");
-        store.preview("a.png", 80, 40);
+        store.preview(P, "a.png", 80, 40);
         let old = picture();
         let weak = Arc::downgrade(&old);
         store.done(Done::Fitted(fits(&jobs)[0], old));
         store.end_frame();
 
         // The panel grows: the old fit stands in until the new one comes.
-        let (image, exact) = store.preview("a.png", 100, 50).unwrap();
+        let (image, exact) = store.preview(P, "a.png", 100, 50).unwrap();
         assert!(!exact && Arc::ptr_eq(&image, &weak.upgrade().unwrap()));
         drop(image);
         store.end_frame();
@@ -729,7 +739,10 @@ mod tests {
         let new = *fits(&jobs).last().unwrap();
         assert_eq!((new.1, new.2), (100, 50));
         store.done(Done::Fitted(new, picture()));
-        assert!(matches!(store.preview("a.png", 100, 50), Some((_, true))));
+        assert!(matches!(
+            store.preview(P, "a.png", 100, 50),
+            Some((_, true))
+        ));
         store.end_frame();
         assert!(
             weak.upgrade().is_none(),
@@ -741,14 +754,14 @@ mod tests {
     fn an_image_drawn_at_two_sizes_keeps_both() {
         let (mut store, jobs) = store();
         load_preview(&mut store, &jobs, "a.png");
-        store.preview("a.png", 80, 40);
-        store.preview("a.png", 40, 20);
+        store.preview(P, "a.png", 80, 40);
+        store.preview(P, "a.png", 40, 20);
         for key in fits(&jobs) {
             store.done(Done::Fitted(key, picture()));
         }
         for _ in 0..2 {
-            assert!(matches!(store.preview("a.png", 80, 40), Some((_, true))));
-            assert!(matches!(store.preview("a.png", 40, 20), Some((_, true))));
+            assert!(matches!(store.preview(P, "a.png", 80, 40), Some((_, true))));
+            assert!(matches!(store.preview(P, "a.png", 40, 20), Some((_, true))));
             store.end_frame();
         }
         assert_eq!(fits(&jobs).len(), 2, "never fitted again");
@@ -758,15 +771,15 @@ mod tests {
     fn clearing_the_preview_forgets_its_images() {
         let (mut store, jobs) = store();
         let serial = load_preview(&mut store, &jobs, "a.png");
-        store.preview("a.png", 80, 40);
+        store.preview(P, "a.png", 80, 40);
         let key = fits(&jobs)[0];
-        store.clear_preview();
+        store.clear_preview(P);
         assert!(forgot(&jobs, serial));
         assert!(!store.done(Done::Fitted(key, picture())));
         assert!(!store.done(Done::Loaded(serial, Ok((1, 1)))));
-        assert!(store.preview_sizes().is_empty());
+        assert!(store.preview_sizes(P).is_empty());
         // Bytes that arrive for an image nobody wants are dropped.
-        store.load_preview("a.png", Source::Data(vec![]));
+        store.load_preview(P, "a.png", Source::Data(vec![]));
         assert_eq!(
             jobs.borrow()
                 .iter()
@@ -790,5 +803,23 @@ mod tests {
         let image = RgbaImage::new(100, 50);
         let f = fit(&image, 40, 40);
         assert_eq!((f.x, f.y, f.width, f.height), (0, 10, 40, 20));
+    }
+
+    #[test]
+    fn documents_keep_their_own_images() {
+        let (mut store, jobs) = store();
+        let serial = load_preview(&mut store, &jobs, "a.png");
+        let window = DocKey::Window(1000);
+        assert!(store.want_preview(window, "a.png"), "another document's");
+        store.load_preview(window, "a.png", Source::Data(vec![4]));
+        store.clear_preview(window);
+        assert!(store.preview_sizes(window).is_empty());
+        assert_eq!(store.preview_sizes(P).len(), 1);
+        assert!(
+            !jobs
+                .borrow()
+                .iter()
+                .any(|j| matches!(j, Job::Forget(s) if *s == serial))
+        );
     }
 }

@@ -52,6 +52,8 @@ pub enum Layer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
+    // The window's handle, 0 for the message grid.
+    pub win: u64,
     pub row: i64,
     pub col: i64,
     pub layer: Layer,
@@ -232,11 +234,19 @@ impl EditorState {
                     self.placements.remove(grid);
                     self.viewports.remove(grid);
                 }
-                RedrawEvent::WinPos { grid, row, col, .. } => {
-                    self.place(*grid, *row as i64, *col as i64, Layer::Window, true, false);
+                RedrawEvent::WinPos {
+                    grid,
+                    win,
+                    row,
+                    col,
+                    ..
+                } => {
+                    let at = (*row as i64, *col as i64);
+                    self.place(*grid, *win, at, Layer::Window, true, false);
                 }
                 RedrawEvent::WinFloatPos {
                     grid,
+                    win,
                     row,
                     col,
                     zindex,
@@ -247,7 +257,7 @@ impl EditorState {
                         zindex: *zindex,
                         compindex: *compindex,
                     };
-                    self.place(*grid, *row, *col, layer, *mouse, true);
+                    self.place(*grid, *win, (*row, *col), layer, *mouse, true);
                 }
                 RedrawEvent::MsgSetPos {
                     grid,
@@ -259,7 +269,7 @@ impl EditorState {
                         zindex: *zindex,
                         compindex: *compindex,
                     };
-                    self.place(*grid, *row as i64, 0, layer, true, false);
+                    self.place(*grid, 0, (*row as i64, 0), layer, true, false);
                 }
                 RedrawEvent::WinHide { grid } => {
                     if let Some(p) = self.placements.get_mut(grid) {
@@ -377,8 +387,17 @@ impl EditorState {
         self.changed_cells = changed;
     }
 
-    fn place(&mut self, grid: GridId, row: i64, col: i64, layer: Layer, mouse: bool, shadow: bool) {
+    fn place(
+        &mut self,
+        grid: GridId,
+        win: u64,
+        (row, col): (i64, i64),
+        layer: Layer,
+        mouse: bool,
+        shadow: bool,
+    ) {
         let placement = Placement {
+            win,
             row,
             col,
             layer,
@@ -408,6 +427,17 @@ impl EditorState {
         });
         order.extend(layered.into_iter().map(|(id, p)| (id, p.row, p.col)));
         order
+    }
+
+    // The grid that shows window `win`, if it is placed.
+    pub fn grid_for_win(&self, win: u64) -> Option<GridId> {
+        if win == 0 {
+            return None;
+        }
+        self.placements
+            .iter()
+            .find(|(id, p)| p.win == win && self.grids.contains_key(id))
+            .map(|(id, _)| *id)
     }
 
     pub fn grid_at(&self, row: i64, col: i64) -> Option<(GridId, i64, i64)> {
@@ -780,6 +810,7 @@ mod tests {
             resize(5, 80, 1),
             RedrawEvent::WinPos {
                 grid: 2,
+                win: 1000,
                 row: 1,
                 col: 0,
                 width: 80,
@@ -787,6 +818,7 @@ mod tests {
             },
             RedrawEvent::WinFloatPos {
                 grid: 4,
+                win: 1001,
                 row: 3,
                 col: 10,
                 zindex: 50,
@@ -807,11 +839,18 @@ mod tests {
         assert_eq!(s.grid_at(4, 12), Some((4, 1, 2)));
         assert_eq!(s.grid_at(10, 40), Some((2, 9, 40)));
         assert_eq!(s.grid_at(0, 5), Some((1, 0, 5)));
+        assert_eq!(s.grid_for_win(1000), Some(2));
+        assert_eq!(s.grid_for_win(1001), Some(4));
+        // The message grid has no window.
+        assert_eq!(s.grid_for_win(0), None);
         s.apply(&[RedrawEvent::WinHide { grid: 4 }]);
         assert_eq!(s.grid_at(4, 12), Some((2, 3, 12)));
         assert_eq!(s.draw_order().len(), 3);
+        // A hidden window still has its grid.
+        assert_eq!(s.grid_for_win(1001), Some(4));
         s.apply(&[RedrawEvent::GridDestroy { grid: 4 }]);
         assert!(!s.placements.contains_key(&4));
+        assert_eq!(s.grid_for_win(1001), None);
     }
 
     #[test]

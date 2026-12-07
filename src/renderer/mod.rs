@@ -24,15 +24,15 @@ use crate::editor::{EditorState, GridChange, Layer, Overlays, Row};
 use crate::geometry::{CellSize, Rect};
 use crate::images::{Fitted, ImageStore};
 use crate::latency::FrameTimings;
+use crate::markdown::{DocKey, Paint, Place};
 use crate::nvim::redraw::GridId;
-use crate::preview::pane::Paint;
 use atlas::{Atlas, AtlasFull};
 use cells::{RowBuilder, RowContext, RowInstances};
 use font::{FontRequest, Fonts};
 use gpu::{Frame, Gpu};
 use image_pipeline::{ImagePipeline, ImageQuad, ImageTexture};
 use pipeline::{CellPipeline, CursorPipeline, Instance, Segment, pack_rgb};
-use plan::{Placed, Planner, PreviewInput, Style};
+use plan::{DocInput, Placed, Planner, Style};
 use raster::Rasterizer;
 use rows::{PreviewKey, RowCache, RowKey, paints_default_bg};
 
@@ -43,7 +43,8 @@ pub struct Scene<'a> {
     // What changed in the grids since the last frame, to animate.
     pub changes: Vec<GridChange>,
     pub images: &'a ImageStore,
-    pub pane: Option<Paint<'a>>,
+    // The Markdown documents: over their grids, and the preview pane's.
+    pub docs: Vec<Paint<'a>>,
     // The scrollbar to highlight, by grid, and whether it is being dragged.
     pub bar_highlight: Option<(GridId, bool)>,
 }
@@ -72,7 +73,7 @@ pub struct Renderer {
     cursor_pipeline: CursorPipeline,
     ui_images: Vec<Instance>,
     last_present: Option<Instant>,
-    preview: PreviewPaint,
+    docs: DocsPaint,
     images: ImagePipeline,
     wallpaper: Option<Wallpaper>,
 }
@@ -84,15 +85,24 @@ struct Wallpaper {
     quad: Option<u32>,
 }
 
+// One document's instances and picture quads, relative to its area's corner.
 #[derive(Default)]
-struct PreviewPaint {
+struct DocPaint {
     // What `rects`, `glyphs` and `quads` were built from, if they are complete.
     key: Option<PreviewKey>,
     rects: Vec<Instance>,
     glyphs: Vec<Instance>,
     quads: Vec<(String, ImageQuad)>,
-    // Uploaded preview pictures, by the address of the store's fit, and when
-    // they were last drawn.
+}
+
+#[derive(Default)]
+struct DocsPaint {
+    docs: HashMap<DocKey, DocPaint>,
+    // The documents of this frame, with their grid and their area, in
+    // drawing order. A picture marker of the plan is an index in it.
+    frame: Vec<(DocKey, Option<GridId>, Rect)>,
+    // Uploaded document pictures, by the address of the store's fit, and
+    // when they were last drawn.
     textures: HashMap<usize, PreviewTexture>,
 }
 
@@ -152,7 +162,7 @@ impl Renderer {
             cursor_pipeline,
             ui_images: Vec::new(),
             last_present: None,
-            preview: PreviewPaint::default(),
+            docs: DocsPaint::default(),
             images,
             wallpaper: None,
         })
@@ -245,7 +255,7 @@ impl Renderer {
             overlays,
             changes,
             images,
-            pane,
+            docs,
             bar_highlight,
         } = scene;
         let start = Instant::now();
@@ -264,24 +274,32 @@ impl Renderer {
         }
 
         let order = state.draw_order();
-        if self.prepare(&order, state, images, pane.as_ref()).is_err() {
+        if self.prepare(&order, state, images, &docs).is_err() {
             log::info!("atlas full, rebuilding");
             self.atlas.clear();
-            if self.prepare(&order, state, images, pane.as_ref()).is_err() {
+            if self.prepare(&order, state, images, &docs).is_err() {
                 // The rows that didn't fit are left out of the frame.
                 log::error!("the visible glyphs do not fit in the atlas");
             }
         }
         let preedit = self.prepare_preedit(state, overlays, images);
         let screen = self.screen();
-        let preview = match (&pane, self.preview.key) {
-            (Some(pane), Some(_)) => Some(PreviewInput {
-                rects: &self.preview.rects,
-                glyphs: &self.preview.glyphs,
-                panel: pane.rect,
-            }),
-            _ => None,
-        };
+        // The documents built whole, the others are left out.
+        let docs: Vec<DocInput> = (self.docs.frame.iter())
+            .filter_map(|(key, grid, area)| {
+                let paint = self.docs.docs.get(key).filter(|p| p.key.is_some())?;
+                Some(DocInput {
+                    grid: *grid,
+                    rects: &paint.rects,
+                    glyphs: &paint.glyphs,
+                    area: *area,
+                })
+            })
+            .collect();
+        let shown: Vec<(DocKey, Rect)> = (self.docs.frame.iter())
+            .filter(|(key, ..)| self.docs.docs.get(key).is_some_and(|p| p.key.is_some()))
+            .map(|&(key, _, area)| (key, area))
+            .collect();
         self.planner.plan(plan::Input {
             editor: state,
             overlays,
@@ -295,7 +313,7 @@ impl Renderer {
             background: self.background,
             opacity: self.opacity,
             ui: &self.ui_images,
-            preview,
+            docs: &docs,
             preedit: preedit.as_ref(),
             wallpaper_since: self.wallpaper.as_ref().map(|w| w.since),
             now: acquired,
@@ -314,7 +332,7 @@ impl Renderer {
             self.cursor_pipeline
                 .upload(&self.gpu.queue, corners, rgb, screen);
         }
-        let image_textures = self.upload_preview_images(images, screen, acquired);
+        let pictures = self.upload_doc_images(images, &shown, screen, acquired);
 
         let drawn = self.planner.drawn();
         let view = frame
@@ -344,30 +362,12 @@ impl Renderer {
                 self.gpu.surface_config.width,
                 self.gpu.surface_config.height,
             ];
-            match self
-                .wallpaper
-                .as_ref()
-                .and_then(|w| Some((&w.texture, w.quad?)))
-            {
-                Some((texture, quad)) => {
-                    self.images
-                        .draw_one(&mut pass, texture, quad, [0, 0, size[0], size[1]], size);
-                    for run in drawn.segments.split_inclusive(|s| s.replace) {
-                        self.pipeline.draw(&mut pass, run, size);
-                        if let Some(base) = run.last().filter(|s| s.replace)
-                            && let Some(scissor) = base.scissor
-                        {
-                            self.images
-                                .draw_one(&mut pass, texture, quad, scissor, size);
-                        }
-                    }
-                }
-                None => self.pipeline.draw(&mut pass, &drawn.segments, size),
-            }
+            self.draw_segments(&mut pass, &drawn.segments, size, &pictures, true);
             let ui = Segment {
                 range: drawn.ui_range.clone(),
                 scissor: None,
                 replace: false,
+                pictures: None,
             };
             self.pipeline.draw(&mut pass, &[ui], size);
             if drawn.cursor_quad.is_some() {
@@ -376,6 +376,7 @@ impl Renderer {
                     range: drawn.cursor_text.clone(),
                     scissor: None,
                     replace: false,
+                    pictures: None,
                 };
                 self.pipeline.draw(&mut pass, &[text], size);
             }
@@ -383,27 +384,10 @@ impl Renderer {
                 range: drawn.preedit_range.clone(),
                 scissor: None,
                 replace: false,
+                pictures: None,
             };
             self.pipeline.draw(&mut pass, &[preedit], size);
-            if let Some(preview) = &drawn.preview {
-                let rects = Segment {
-                    range: preview.rects.clone(),
-                    scissor: Some(preview.panel),
-                    replace: false,
-                };
-                self.pipeline.draw(&mut pass, &[rects], size);
-                let textures: Vec<&ImageTexture> = image_textures
-                    .iter()
-                    .filter_map(|id| self.preview.textures.get(id).map(|t| &t.texture))
-                    .collect();
-                self.images.draw(&mut pass, &textures, preview.panel);
-                let glyphs = Segment {
-                    range: preview.glyphs.clone(),
-                    scissor: Some(preview.panel),
-                    replace: false,
-                };
-                self.pipeline.draw(&mut pass, &[glyphs], size);
-            }
+            self.draw_segments(&mut pass, &drawn.last, size, &pictures, false);
         }
         let snapshot = self.snapshot.take();
         let readback = (snapshot.is_some() || self.record.is_some())
@@ -436,13 +420,51 @@ impl Renderer {
         order: &[Placed],
         state: &EditorState,
         images: &ImageStore,
-        pane: Option<&Paint>,
+        docs: &[Paint],
     ) -> Result<(), AtlasFull> {
         self.rows.start();
-        let preview = self.prepare_preview(pane);
+        let docs = self.prepare_docs(docs, order, state);
         let rows = self.update_rows(order, state, images);
         let ui = self.prepare_ui_images(images);
-        preview.and(rows).and(ui)
+        docs.and(rows).and(ui)
+    }
+
+    // Draws `segments`, and at their markers, the wallpaper (under a grid's
+    // background) or a document's pictures.
+    fn draw_segments(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        segments: &[Segment],
+        size: [u32; 2],
+        pictures: &[(u32, Vec<usize>)],
+        wallpaper: bool,
+    ) {
+        let wallpaper = (self.wallpaper.as_ref())
+            .and_then(|w| Some((&w.texture, w.quad?)))
+            .filter(|_| wallpaper);
+        if let Some((texture, quad)) = wallpaper {
+            self.images
+                .draw_one(pass, texture, quad, [0, 0, size[0], size[1]], size);
+        }
+        for run in segments.split_inclusive(|s| s.replace || s.pictures.is_some()) {
+            self.pipeline.draw(pass, run, size);
+            let Some(last) = run.last() else { continue };
+            let Some(scissor) = last.scissor else {
+                continue;
+            };
+            if last.replace
+                && let Some((texture, quad)) = wallpaper
+            {
+                self.images.draw_one(pass, texture, quad, scissor, size);
+            }
+            if let Some((first, ids)) = last.pictures.and_then(|i| pictures.get(i as usize)) {
+                let textures: Vec<&ImageTexture> = ids
+                    .iter()
+                    .filter_map(|id| self.docs.textures.get(id).map(|t| &t.texture))
+                    .collect();
+                self.images.draw(pass, &textures, *first, scissor);
+            }
+        }
     }
 
     // Builds the text an input method is composing, at the origin. The plan
@@ -632,30 +654,68 @@ impl Renderer {
         Ok(())
     }
 
-    fn prepare_preview(&mut self, pane: Option<&Paint>) -> Result<(), AtlasFull> {
-        let p = &mut self.preview;
-        let Some(&Paint { rect, doc, scroll }) = pane else {
-            p.key = None;
-            p.rects.clear();
-            p.glyphs.clear();
-            p.quads.clear();
-            return Ok(());
-        };
-        let Rect {
-            x: px,
-            y: py,
-            w: pw,
-            h: ph,
-        } = rect;
-        let scroll = scroll.round();
+    // Builds the documents of the frame, each relative to its area's corner.
+    // A document over a grid that is not drawn is left out.
+    fn prepare_docs(
+        &mut self,
+        paints: &[Paint],
+        order: &[Placed],
+        state: &EditorState,
+    ) -> Result<(), AtlasFull> {
+        let m = self.fonts.metrics;
+        self.docs.frame.clear();
+        let mut result = Ok(());
+        for paint in paints {
+            let (grid, area) = match paint.place {
+                Place::Pane(rect) => (None, rect),
+                Place::Grid { grid, inset } => {
+                    let Some(&(_, row, col)) = order.iter().find(|(id, ..)| *id == grid) else {
+                        continue;
+                    };
+                    let Some(g) = state.grids.get(&grid) else {
+                        continue;
+                    };
+                    let [top, right, bottom, left] = inset.map(i64::from);
+                    let cols = (g.width() as i64 - left - right).max(0);
+                    let rows = (g.height() as i64 - top - bottom).max(0);
+                    let area = Rect {
+                        x: (col + left) as f32 * m.width,
+                        y: (row + top) as f32 * m.height,
+                        w: cols as f32 * m.width,
+                        h: rows as f32 * m.height,
+                    };
+                    (Some(grid), area)
+                }
+            };
+            if area.w <= 0.0 || area.h <= 0.0 {
+                continue;
+            }
+            self.docs.frame.push((paint.key, grid, area));
+            result = result.and(self.prepare_doc(paint, area, grid.is_none()));
+        }
+        let frame = &self.docs.frame;
+        self.docs
+            .docs
+            .retain(|key, _| frame.iter().any(|(k, ..)| k == key));
+        result
+    }
 
-        let key = PreviewKey {
+    // Builds one document for an area of `area`'s size, with the line
+    // between it and the grid if it is the pane.
+    fn prepare_doc(&mut self, paint: &Paint, area: Rect, divider: bool) -> Result<(), AtlasFull> {
+        let &Paint {
+            key, doc, scroll, ..
+        } = paint;
+        let (pw, ph) = (area.w, area.h);
+        let scroll = scroll.round();
+        let cache_key = PreviewKey {
             doc: Arc::as_ptr(doc) as usize,
             scroll: scroll as i64,
-            rect: [px as u32, py as u32, pw as u32, ph as u32],
+            rect: [0, 0, pw as u32, ph as u32],
             atlas: self.atlas.epoch(),
         };
-        if p.key == Some(key) {
+        let p = self.docs.docs.entry(key).or_default();
+        if p.key == Some(cache_key) {
             return Ok(());
         }
         p.key = None;
@@ -664,26 +724,24 @@ impl Renderer {
         p.quads.clear();
         let (top, bottom) = (scroll, scroll + ph);
         p.rects
-            .push(Instance::solid(px, py, pw, ph, doc.background));
+            .push(Instance::solid(0.0, 0.0, pw, ph, doc.background));
         for r in &doc.rects {
             if r.y + r.h >= top && r.y <= bottom && r.w > 0.0 && r.h > 0.0 {
-                p.rects.push(Instance::solid(
-                    px + r.x,
-                    py + r.y - scroll,
-                    r.w,
-                    r.h,
-                    r.color,
-                ));
+                p.rects
+                    .push(Instance::solid(r.x, r.y - scroll, r.w, r.h, r.color));
             }
         }
-        let line = (self.scale as f32).round().max(1.0);
-        p.rects.push(Instance::solid(px, py, line, ph, doc.divider));
+        if divider {
+            let line = (self.scale as f32).round().max(1.0);
+            p.rects
+                .push(Instance::solid(0.0, 0.0, line, ph, doc.divider));
+        }
         for img in &doc.images {
             if img.y + img.h >= top && img.y <= bottom {
                 p.quads.push((
                     img.url.clone(),
                     ImageQuad {
-                        pos: [px + img.x, py + img.y - scroll],
+                        pos: [img.x, img.y - scroll],
                         size: [img.w, img.h],
                         alpha: 1.0,
                     },
@@ -698,8 +756,8 @@ impl Renderer {
             else {
                 continue;
             };
-            self.preview.glyphs.push(Instance {
-                pos: [px + g.x + ag.left as f32, py + g.y - scroll - ag.top as f32],
+            p.glyphs.push(Instance {
+                pos: [g.x + ag.left as f32, g.y - scroll - ag.top as f32],
                 size: [ag.size[0] as f32, ag.size[1] as f32],
                 uv: [ag.uv[0] as f32, ag.uv[1] as f32],
                 color: pack_rgb(g.color),
@@ -710,61 +768,76 @@ impl Renderer {
                 },
             });
         }
-        self.preview.key = Some(key);
+        p.key = Some(cache_key);
         Ok(())
     }
 
-    // Uploads the preview's visible pictures and the wallpaper, and returns
-    // the textures of the preview's quads, in order.
-    fn upload_preview_images(
+    // Uploads the documents' visible pictures and the wallpaper. Returns, for
+    // each document of `shown`, the index of its first quad and the textures
+    // of its quads, in order.
+    fn upload_doc_images(
         &mut self,
         images: &ImageStore,
+        shown: &[(DocKey, Rect)],
         screen: [f32; 2],
         now: Instant,
-    ) -> Vec<usize> {
+    ) -> Vec<(u32, Vec<usize>)> {
         const KEEP: Duration = Duration::from_secs(2);
-        let p = &mut self.preview;
-        let mut ids = Vec::new();
+        let docs = &mut self.docs;
+        let mut pictures = Vec::new();
         let mut quads = Vec::new();
-        for (url, quad) in &p.quads {
-            let (w, h) = (quad.size[0].round() as u32, quad.size[1].round() as u32);
-            let Some((image, exact)) = images.preview(url, w, h) else {
+        for &(key, area) in shown {
+            let first = quads.len() as u32;
+            let mut ids = Vec::new();
+            let Some(paint) = docs.docs.get(&key) else {
+                pictures.push((first, ids));
                 continue;
             };
-            let id = Arc::as_ptr(&image) as usize;
-            match p.textures.get_mut(&id) {
-                Some(t) => t.used = now,
-                None => {
-                    let texture = self.images.create_texture(
-                        &self.gpu.device,
-                        &self.gpu.queue,
-                        image.width,
-                        image.height,
-                        &image.rgba,
-                    );
-                    p.textures.insert(
-                        id,
-                        PreviewTexture {
-                            image: Arc::downgrade(&image),
-                            texture,
-                            used: now,
-                        },
-                    );
+            for (url, quad) in &paint.quads {
+                let quad = &ImageQuad {
+                    pos: [area.x + quad.pos[0], area.y + quad.pos[1]],
+                    ..*quad
+                };
+                let (w, h) = (quad.size[0].round() as u32, quad.size[1].round() as u32);
+                let Some((image, exact)) = images.preview(key, url, w, h) else {
+                    continue;
+                };
+                let id = Arc::as_ptr(&image) as usize;
+                match docs.textures.get_mut(&id) {
+                    Some(t) => t.used = now,
+                    None => {
+                        let texture = self.images.create_texture(
+                            &self.gpu.device,
+                            &self.gpu.queue,
+                            image.width,
+                            image.height,
+                            &image.rgba,
+                        );
+                        docs.textures.insert(
+                            id,
+                            PreviewTexture {
+                                image: Arc::downgrade(&image),
+                                texture,
+                                used: now,
+                            },
+                        );
+                    }
                 }
+                ids.push(id);
+                // A stale fit is stretched over the whole box.
+                quads.push(if exact {
+                    ImageQuad {
+                        pos: [quad.pos[0] + image.x as f32, quad.pos[1] + image.y as f32],
+                        size: [image.width as f32, image.height as f32],
+                        alpha: quad.alpha,
+                    }
+                } else {
+                    *quad
+                });
             }
-            ids.push(id);
-            // A stale fit is stretched over the whole box.
-            quads.push(if exact {
-                ImageQuad {
-                    pos: [quad.pos[0] + image.x as f32, quad.pos[1] + image.y as f32],
-                    size: [image.width as f32, image.height as f32],
-                    alpha: quad.alpha,
-                }
-            } else {
-                *quad
-            });
+            pictures.push((first, ids));
         }
-        p.textures.retain(|_, t| {
+        docs.textures.retain(|_, t| {
             t.image.strong_count() > 0 && now.saturating_duration_since(t.used) < KEEP
         });
         if let Some(wp) = &mut self.wallpaper {
@@ -782,7 +855,7 @@ impl Renderer {
         }
         self.images
             .upload(&self.gpu.device, &self.gpu.queue, &quads, screen);
-        ids
+        pictures
     }
 }
 

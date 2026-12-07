@@ -71,6 +71,22 @@ The longer story is [on my blog](https://johnright.github.io/posts/nvright-laten
   affect typing latency. `Ctrl+Shift+V` with an image in the clipboard (a
   screenshot, say) saves it as a PNG next to the file and inserts the link;
   dropping an image file on a markdown buffer inserts a relative link.
+- **Markdown in Neovim windows**: LSP hover is drawn as rendered Markdown,
+  with the same layout as the preview, inside the float's border (turn it off
+  with `--no-markdown-hover`). The float is still Neovim's: entering it shows
+  its text again, to select from. A plugin can have any window drawn this way,
+  with one line that does nothing outside nvright:
+
+  ```lua
+  if _G.nvright_markdown then _G.nvright_markdown.attach(win, { fit = 'shrink' }) end
+  ```
+
+  `fit = 'scroll'` (the default) follows the window's view of its buffer,
+  `'shrink'` makes the text smaller until the whole buffer fits (slides);
+  `size = <points>` sets the text size, `focused = 'raw'` shows the cells
+  while the cursor is in the window. `_G.nvright_markdown.detach(win)` undoes
+  it; closing the window or showing another buffer in it does too. Clicking a
+  link in it opens it. Needs `ext_multigrid` (the default).
 - Images in Neovim: [snacks.image](https://github.com/folke/snacks.nvim/blob/main/docs/image.md)
   works. nvright speaks the part of the kitty graphics protocol it uses
   (unicode placeholders), so images scroll, split and sit under floats like
@@ -260,6 +276,7 @@ Started from a WSL terminal, Neovim opens in the current folder of that distro.
 | `--preview-width <0.2-0.8>` | 0.45 | share of the window taken by the markdown preview |
 | `--preview-font <family>` | Segoe UI | font of the markdown preview |
 | `--preview-font-size <pt>` | the editor font size | text size of the markdown preview |
+| `--no-markdown-hover` | | draw LSP hover as Neovim's cells, not as rendered Markdown |
 | `--wait`, `-f` | | macOS: stay until the window closes (`$EDITOR`) |
 | `--system-background` | | set `'background'` from the system's light/dark mode |
 | `--no-titlebar-colors` | | macOS: keep the system's title bar colors |
@@ -365,13 +382,18 @@ scripts/run-win.sh --release -- --latency some_file.ts
 - `src/kitty.rs`: kitty graphics for snacks.image. A Lua shim reroutes what
   snacks writes to the terminal, images are decoded and fitted on a thread and
   end up in the glyph atlas, one slice per placeholder cell.
-- `src/preview/`: the markdown preview. A small Lua module installed at attach
-  time sends the buffer text (debounced), the treesitter highlights of its code
-  blocks (cached per block), the visible lines and the theme colors;
-  `pulldown-cmark` parses it and `cosmic-text` lays it out into glyphs,
-  rectangles and images on a background thread, drawn by the same pipeline as
-  the grid (plus a textured quad per image). Images are decoded with `image`
-  and `resvg` (SVG); remote ones are downloaded with the system `curl`.
+- `src/markdown/`: Markdown documents. Shared Lua sends the treesitter
+  highlights of code blocks (cached per block) and the theme colors;
+  `pulldown-cmark` parses the text and `cosmic-text` lays it out into glyphs,
+  rectangles and images on a background thread, which keeps the newest job of
+  each document. Documents are drawn by the same pipeline as the grid (plus a
+  textured quad per image). Images are decoded with `image` and `resvg` (SVG);
+  remote ones are downloaded with the system `curl`.
+- `src/preview/`: the markdown preview pane. A small Lua module installed at
+  attach time sends the buffer text (debounced) and the visible lines.
+- `src/mdwin/`: Neovim windows drawn as Markdown (LSP hover, plugins). Each
+  document is drawn right after its window's grid, inside its border, so
+  higher floats still cover it.
 - `src/app.rs`: the winit event loop, input translation and window management.
 
 To regenerate the icon after editing `assets/icon.svg`:

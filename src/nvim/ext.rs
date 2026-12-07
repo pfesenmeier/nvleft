@@ -31,6 +31,9 @@ pub struct LuaFeatures {
 #[derive(Debug)]
 pub enum NvimEvent {
     Preview(crate::preview::PreviewEvent),
+    // The colours of Markdown documents, from the colorscheme.
+    MarkdownTheme(std::collections::HashMap<String, u32>),
+    MarkdownWindow(crate::mdwin::Event),
     Marks(crate::scrollbar::MarksEvent),
     Recent(crate::jumplist::RecentEvent),
     UiImg(crate::ui_img::Event),
@@ -94,7 +97,10 @@ impl Extension {
 // In install order.
 pub const ALL: &[&Extension] = &[
     &WHEEL,
+    // Before the preview and Markdown windows, which use it.
+    &crate::markdown::EXTENSION,
     &crate::preview::EXTENSION,
+    &crate::mdwin::EXTENSION,
     &MULTICURSOR,
     &crate::scrollbar::EXTENSION,
     &crate::distros::EXTENSION,
@@ -293,8 +299,18 @@ mod tests {
         for (i, ext) in ALL.iter().enumerate() {
             let file = dir.join(format!("{i}.lua"));
             std::fs::write(&file, ext.source()).unwrap();
+            // The extensions before it are installed too: some use them.
+            let earlier: String = (0..i)
+                .map(|j| {
+                    format!(
+                        "assert(loadfile([[{}]]))(9999, {{ 'Ubuntu' }}) ",
+                        dir.join(format!("{j}.lua")).display()
+                    )
+                })
+                .collect();
             let script = format!(
                 "lua local ok, err = pcall(function() \
+                   {earlier} \
                    assert(loadfile([[{}]]))(9999, {{ 'Ubuntu' }}) \
                    vim.o.mousescroll = 'ver:5,hor:2' \
                    vim.cmd('edit {}') \
