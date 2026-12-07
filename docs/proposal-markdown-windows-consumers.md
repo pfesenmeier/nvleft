@@ -24,6 +24,7 @@ if md then md.attach(win, { path = file }) end
   relative to. Default: the buffer's name.
 - The text is the preview's size, scrolled with the window's view. Ctrl +/-
   zoom scales it. The cursor is not drawn in the window.
+- Clicking a link opens it. Other clicks and the wheel go to Neovim.
 - The GUI reads the buffer and follows its changes, so callers keep filling
   the buffer as they do now. Without nvright, `md` is `nil` and nothing
   changes.
@@ -84,6 +85,28 @@ Neovim's `_normalize_markdown` turns each `---` into a row of `─`. `mdwin`
 sends such rows back as `---` for every attached window (see the first
 proposal), so hover needs nothing of its own for it.
 
+### Links
+
+Opening the links in hover documentation (Microsoft Learn, docs.rs, MDN) is
+required. Hover ships only with both of these:
+
+- **Mouse.** Clicking a link in the rendered hover opens it, with no
+  modifier. Web links open in the default browser on the GUI's side (the
+  Windows browser from WSL), through the same code as Ctrl+click on a URL in
+  the grid. The click doesn't reach Neovim, so the hover stays open. See
+  "Input" in the first proposal.
+- **Keyboard.** `hover.lua` maps `gx` in the hover's buffer (buffer-local,
+  Normal mode). Enter the hover with `K K`, then `gx` opens its link, or, when
+  there are several, lists them with `vim.ui.select` by their text. The links
+  are read from the buffer's lines (`[text](url)`, `<url>` and bare
+  `https://` URLs), so `gx` doesn't need the cursor, which isn't drawn. The URL
+  goes to the GUI with `rpc_notify('nvright_mdwin', 'open', { url })` and opens
+  the same way as a click, not with `vim.ui.open` inside WSL.
+
+Today, in a raw hover, Markdown conceals a link's URL, so neither Ctrl+click
+nor Neovim's `gx` on the visible text reliably reaches it. Both ways above
+work on every link.
+
 ### Size
 
 Neovim sizes the float for the raw text in the cell font. Rendered text at
@@ -126,7 +149,8 @@ drawn by the GUI as rendered Markdown."
 ## Left out
 
 - **Selecting text** in a rendered window. Visual mode works on the buffer
-  but isn't shown. To copy from a hover, turn `markdown_hover` off.
+  but isn't shown. To copy from a hover, turn `markdown_hover` off. (Opening
+  links is not left out: see [Links](#links).)
 - **Fitting a slide to the window.** A slide that is too long scrolls with the
   window like any other.
 - **Options** for text size, focus behaviour or rewriting the text.
@@ -135,8 +159,8 @@ drawn by the GUI as rendered Markdown."
 
 ## Plan
 
-1. `hover.lua`, `HOVER`, `LuaFeatures::markdown_hover` and the config key.
-   Needs steps 1–4 of the first proposal. A test in `ext.rs`, like
+1. `hover.lua` with its `gx`, `HOVER`, `LuaFeatures::markdown_hover` and the
+   config key. Needs steps 1–5 of the first proposal, links included. A test in `ext.rs`, like
    `installs_in_headless_nvim_without_a_ui`, runs a fake hover in a headless
    Neovim and checks that `attach` is called, so a change in Neovim shows up
    in CI.

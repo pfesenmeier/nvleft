@@ -157,10 +157,25 @@ underneath.
 
 #### 5. Input
 
-At first, none: wheel events and clicks go to Neovim as they do now. Next
-step: in `pointer.rs`, a click on a link in a window document opens it like a
-link in the preview, and the wheel over a `scroll` document that is not
-focusable scrolls it in the GUI, using the pane's `manual_scroll`.
+Links are required: hover documentation links to reference pages (Microsoft
+Learn, docs.rs, MDN), and those must open. In `pointer.rs`:
+
+- A plain left click on a link in a window document follows it, as a click in
+  the side preview does (`Pane::click`, `src/preview/pane.rs:245`). The
+  pointer becomes a hand over links (`update_link_cursor`). The click is not
+  sent to Neovim, so the hover stays open and focus stays where it was.
+- The target goes through `preview::link_target`: a web URL opens through
+  `App::follow` and `Desktop::open_url`, like Ctrl+click on a URL in the grid,
+  so it opens in the Windows browser from WSL and respects `--hidden`. A
+  `#heading` scrolls the window to it, by asking Neovim to set the window's
+  view. A relative file opens in Neovim, relative to `path`.
+- Any other click, and the wheel, go to Neovim as now. Neovim scrolls the
+  float, and the document follows the view.
+
+The links' rects are already in `Document::links`, and `Document::link_at`
+finds one under a point. What is new is finding the window document under
+the pointer: the grid under the pointer (`EditorState::grid_at`), then that
+grid's document, then the point relative to its inner area and scroll.
 
 ## Plan
 
@@ -175,8 +190,9 @@ Each step can be merged on its own.
    test: a document attached to grid 3 is drawn after grid 3 and before a
    higher float.
 4. **The `mdwin` extension**: the Lua API, events and `MarkdownWindows`.
-5. **Hover**, behind `markdown_hover`, and the opt-in in slidedeck.nvim.
-6. **Links and the wheel** in window documents.
+5. **Links** in window documents.
+6. **Hover**, behind `markdown_hover`, and the opt-in in slidedeck.nvim. Hover
+   ships only with step 5.
 
 Steps 1 to 3 are refactors that make the side preview the first user of the
 new path. User-visible work starts at step 4.
