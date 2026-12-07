@@ -548,6 +548,12 @@ impl App {
             self.windows.set_look(look);
             let state = &self.session.state;
             (self.windows).layout(state, cell, &mut self.images, || renderer.font_db());
+            for (win, rows) in self.windows.fits(&self.session.state, cell) {
+                self.send(NvimCommand::Lua(
+                    crate::mdwin::FIT.into(),
+                    vec![win.into(), rows.into()],
+                ));
+            }
         }
     }
 

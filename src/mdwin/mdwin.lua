@@ -197,7 +197,9 @@ end
 -- it closes or shows another buffer. `opts.path`: the file relative images
 -- and links are relative to; default: the buffer's name. Calling it again on
 -- an attached window makes it rendered again, as if just attached. Returns
--- whether it was attached.
+-- whether it was attached. `opts.fit`: nvright sets the height of the float
+-- to what its rendered document needs, as for hover, whose size Neovim
+-- picked for the raw text.
 function M.attach(win, opts)
   opts = opts or {}
   if win == nil or win == 0 then
@@ -216,8 +218,9 @@ function M.attach(win, opts)
   if path ~= '' then
     path = vim.fn.fnamemodify(path, ':p')
   end
-  M.wins[win] = { buf = buf, path = path, rendered = true, entered = false }
-  notify('attach', { win = win })
+  local fit = opts.fit == true
+  M.wins[win] = { buf = buf, path = path, rendered = true, entered = false, fit = fit }
+  notify('attach', { win = win, fit = fit })
   map_tab(buf)
   track(buf)
   send_text(win)
@@ -260,6 +263,21 @@ function M.open_file(win, target)
   end
   api.nvim_set_current_win(dest)
   vim.cmd.edit(vim.fn.fnameescape(path))
+end
+
+-- For the GUI. Sets the height of float `win`, attached with `fit`, to the
+-- `rows` its document needs, as far as the editor has room.
+function M.fit(win, rows)
+  local w = M.wins[win]
+  if not (w and w.fit and api.nvim_win_is_valid(win)) then
+    return
+  end
+  if api.nvim_win_get_config(win).relative == '' then
+    return
+  end
+  local border = inset(win)
+  local room = vim.o.lines - vim.o.cmdheight - border[1] - border[3]
+  api.nvim_win_set_config(win, { height = math.max(1, math.min(rows, room)) })
 end
 
 -- For the GUI. Scrolls window `win` so that its line `line` (1-based) is at
