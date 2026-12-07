@@ -46,40 +46,39 @@ everything else, and the GUI cannot tell which grid is which Neovim window
 A new extension, `src/mdwin/mdwin.lua`, installs:
 
 ```lua
--- Draw window `win` as rendered Markdown until it closes or detach is called.
-_G.nvright_markdown.attach(win, {
-  fit = 'scroll',  -- 'scroll': follow the window's view; 'shrink': scale the
-                   -- text down until the whole buffer fits
-  size = nil,      -- text size in points; nil: preview_font_size, else the editor's
-})
-_G.nvright_markdown.detach(win)
+-- Draw window `win` as rendered Markdown, until it closes or shows another
+-- buffer. `path`: the file relative images and links are relative to;
+-- default: the buffer's name.
+_G.nvright_markdown.attach(win, { path = nil })
 ```
 
 A plugin uses it like this, and does nothing outside nvright:
 
 ```lua
-if _G.nvright_markdown then _G.nvright_markdown.attach(win, { fit = 'shrink' }) end
+local md = rawget(_G, 'nvright_markdown')
+if md then md.attach(win, { path = file }) end
 ```
 
 For an attached window, the Lua side:
 
-- sends `nvright_mdwin 'attach' { win, path, lines, hl, fit, size, inset }`,
+- sends `nvright_mdwin 'attach' { win, path, lines, hl, inset }`,
   where `hl` reuses the preview's fenced-code highlighting and `inset` is the
   border width on each side, from `nvim_win_get_config(win).border`;
 - attaches to the buffer and sends the text again on change, debounced like
   the preview;
-- sends `view { win, topline, botline, lines }` on `WinScrolled`, for `fit =
-  'scroll'`;
+- sends `view { win, topline, botline, lines }` on `WinScrolled`;
 - sends `detach { win }` on `WinClosed`, or when the window shows another buffer
   (`BufWinEnter`).
 
 The code highlighting and theme functions in `preview/preview.lua` move to a
 shared chunk loaded by both extensions, so the theme is sent once.
 
+Rows made only of `─` are sent as `---`. Neovim's LSP floats draw thematic
+breaks that way, and such a row is almost never meant as Markdown.
+
 **Hover.** With `markdown_hover = true` (config file) or `--markdown-hover`,
-`mdwin.lua` attaches to the floats made by `vim.lsp.util.open_floating_preview`
-when their filetype is `markdown`, by wrapping that function. How to detect
-these floats needs checking against Neovim 0.12 and 0.13 when this is built.
+nvright attaches hover windows itself. See
+[the consumers proposal](proposal-markdown-windows-consumers.md).
 
 ### The GUI side
 
@@ -119,11 +118,11 @@ highlights, options, view and laid-out `Document`. It:
 - decodes `nvright_mdwin` notifications into `NvimEvent::MarkdownWindow`
   (registered in `ext::ALL`, `src/nvim/ext.rs:95`);
 - asks the core for a layout when the text, theme, look or window size changes.
-  The width is the window's inner width in pixels. With `fit = 'shrink'` the
-  worker lays out at a few sizes (a short binary search), down to a floor, and
-  keeps the largest that fits the inner height;
-- works out the scroll: for `scroll`, from the view, with the preview's
-  `scroll_for_view`; for `shrink`, 0;
+  The width is the window's inner width in pixels, and the text size is the
+  preview's (`preview_font_size`, else the editor's), so Ctrl +/- zoom scales
+  it like everything else;
+- works out the scroll from the window's view, with the preview's
+  `scroll_for_view`;
 - drops a document when its grid is destroyed, as well as on `detach`.
 
 `App::on_nvim` (`src/app.rs:560`) routes the events, and `reconcile()` hands
@@ -175,11 +174,9 @@ Each step can be merged on its own.
    one preview to a list, and draw the side pane through it. Add a planner
    test: a document attached to grid 3 is drawn after grid 3 and before a
    higher float.
-4. **The `mdwin` extension**: the Lua API, events, `MarkdownWindows`, and
-   `fit = 'scroll'`.
-5. **Hover**, behind `markdown_hover`.
-6. **`fit = 'shrink'`**, and the one-line opt-in in slidedeck.nvim.
-7. **Links and the wheel** in window documents.
+4. **The `mdwin` extension**: the Lua API, events and `MarkdownWindows`.
+5. **Hover**, behind `markdown_hover`, and the opt-in in slidedeck.nvim.
+6. **Links and the wheel** in window documents.
 
 Steps 1 to 3 are refactors that make the side preview the first user of the
 new path. User-visible work starts at step 4.
@@ -188,15 +185,12 @@ new path. User-visible work starts at step 4.
 
 - **Text size in hover.** Neovim sizes hover floats for the raw text in the
   cell font. Proportional text at the same size is usually narrower, so it
-  fits, but tables and code blocks can be wider. Start with `scroll` and the
-  editor's text size, and see whether hover needs `shrink` too.
-- **Hover detection.** Wrapping `open_floating_preview` is the least magic
-  approach, but it depends on Neovim's internals. Check what 0.12 and 0.13
-  leave on the float (window or buffer variables) before choosing.
-- **Focused documents.** For a focused window (slides, or hover entered with
-  `K K`), Visual mode and the cursor mean nothing on the rendered text. Hiding
-  the cursor is enough for slides. For hover it may be better to show the raw
-  cells while the window has focus.
+  fits, but tables and code blocks can be wider; they scroll with the
+  window.
+- **Selecting text.** An attached window is always drawn rendered, focused
+  or not, and its cursor is not drawn, so Visual mode shows nothing. This is
+  accepted for now: one behaviour, no modes. Copying from a hover means
+  turning `markdown_hover` off.
 - **Several large documents at once.** The layout is fast for a hover or a
   slide. A plugin that attaches many big windows would queue work on the one
   worker. Revisit if it happens.
