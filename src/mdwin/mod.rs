@@ -72,6 +72,12 @@ pub enum Event {
     Detach {
         win: u64,
     },
+    // Scroll the document of a window attached with `fit` by `rows` (up:
+    // negative): nvright scrolls it, as its height isn't the raw text's.
+    Scroll {
+        win: u64,
+        rows: f32,
+    },
 }
 
 pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
@@ -116,6 +122,11 @@ pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
             on: get("on").and_then(Value::as_bool)?,
         },
         "detach" => Event::Detach { win },
+        "scroll" => Event::Scroll {
+            win,
+            rows: get("rows").and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))?
+                as f32,
+        },
         _ => return None,
     })
 }
@@ -130,6 +141,10 @@ struct Window {
     // Its height follows its document, and the rows asked for last.
     fit: bool,
     asked: Option<u32>,
+    // With `fit`: how far its document is scrolled, in pixels, and the rows
+    // to scroll it by once its size is known.
+    scroll: f32,
+    pending: f32,
 }
 
 // The attached windows and their documents.
@@ -176,10 +191,14 @@ impl MarkdownWindows {
                     placed: false,
                     fit,
                     asked: None,
+                    scroll: 0.0,
+                    pending: 0.0,
                 });
                 window.rendered = true;
                 window.fit = fit;
                 window.asked = None;
+                window.scroll = 0.0;
+                window.pending = 0.0;
                 true
             }
             Event::Rendered { win, on } => match self.windows.get_mut(&win) {
@@ -210,6 +229,20 @@ impl MarkdownWindows {
                 images.clear_preview(DocKey::Window(win));
                 self.windows.remove(&win).is_some()
             }
+            Event::Scroll { win, rows } => self.scroll(win, rows),
+        }
+    }
+
+    // Scrolls the document of window `win`, attached with `fit`, by `rows`
+    // (up: negative), once `fits` knows how far it can go. Returns whether
+    // there was one.
+    pub fn scroll(&mut self, win: u64, rows: f32) -> bool {
+        match self.windows.get_mut(&win) {
+            Some(window) if window.fit && window.rendered => {
+                window.pending += rows;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -276,6 +309,7 @@ impl MarkdownWindows {
 
     // The windows attached with `fit` whose height isn't what their
     // document needs, with the rows it needs. Each height is asked for once.
+    // Scrolls their documents by the rows asked for, as far as they go.
     pub fn fits(&mut self, state: &EditorState, cell: CellSize) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
         for (&win, window) in &mut self.windows {
@@ -290,6 +324,9 @@ impl MarkdownWindows {
             };
             let [top, _, bottom, _] = window.inset;
             let rows = g.height().saturating_sub(top as usize + bottom as usize) as u32;
+            let max = (doc.height - rows as f32 * cell.height).max(0.0);
+            window.scroll = (window.scroll + window.pending * cell.height).clamp(0.0, max);
+            window.pending = 0.0;
             let wanted = ((doc.height / cell.height).ceil() as u32).max(1);
             if wanted != rows && window.asked != Some(wanted) {
                 window.asked = Some(wanted);
@@ -318,6 +355,8 @@ impl MarkdownWindows {
             };
             let max = (doc.height - height).max(0.0);
             let scroll = match state.viewports.get(&grid) {
+                // Its height isn't the raw text's: nvright scrolls it.
+                _ if window.fit => window.scroll.min(max),
                 Some(v) if v.win == win && v.lines > 0 => {
                     let top = v.top as u32 + 1;
                     let bot = (v.bot as u32).max(top);
@@ -355,12 +394,14 @@ impl MarkdownWindows {
                     w,
                     h,
                 };
+                let fit = self.windows.get(&win).is_some_and(|w| w.fit);
                 Some(WindowDoc {
                     grid,
                     win,
                     area,
                     scroll: paint.scroll,
                     doc: paint.doc,
+                    own_scroll: fit,
                 })
             })
             .collect()
@@ -570,6 +611,13 @@ mod tests {
             parse_notification(vec!["detach".into(), map(vec![("win", 7.into())])]),
             Some(Event::Detach { win: 7 })
         );
+        assert_eq!(
+            parse_notification(vec![
+                "scroll".into(),
+                map(vec![("win", 7.into()), ("rows", (-4).into())]),
+            ]),
+            Some(Event::Scroll { win: 7, rows: -4.0 })
+        );
         // No window, no event.
         assert_eq!(parse_notification(vec!["detach".into()]), None);
     }
@@ -738,6 +786,58 @@ mod tests {
         };
         laid(&mut w, doc, &mut images);
         assert!(w.fits(&state, cell()).is_empty());
+    }
+
+    #[test]
+    fn nvright_scrolls_a_fit_window_as_far_as_its_document_goes() {
+        let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
+        let fit = Event::Attach {
+            win: WIN,
+            fit: true,
+        };
+        w.on_nvim(fit.clone(), &mut images);
+        w.on_nvim(text([1; 4]), &mut images);
+        w.set_look(look());
+        // Lines 1 to 8 of 100 shown: the view would put the document's end
+        // past the middle; the float's own scroll starts at its top.
+        let state = editor(0, 8);
+        w.layout(&state, cell(), &mut images, fonts);
+        let doc = Document {
+            height: 400.0,
+            anchors: vec![(0, 0.0), (100, 400.0)],
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        w.fits(&state, cell());
+        assert_eq!(w.paints(&state, cell())[0].scroll, 0.0);
+        assert!(w.hits(&state, cell())[0].own_scroll);
+        // 3 rows down, then far past the end: 400 - 8 rows of 20.
+        let down = Event::Scroll {
+            win: WIN,
+            rows: 3.0,
+        };
+        assert!(w.on_nvim(down, &mut images));
+        w.fits(&state, cell());
+        assert_eq!(w.paints(&state, cell())[0].scroll, 60.0);
+        assert!(w.scroll(WIN, 100.0));
+        w.fits(&state, cell());
+        assert_eq!(w.paints(&state, cell())[0].scroll, 240.0);
+        // Back up, not past the top.
+        w.scroll(WIN, -1.0);
+        w.fits(&state, cell());
+        assert_eq!(w.paints(&state, cell())[0].scroll, 220.0);
+        w.scroll(WIN, -100.0);
+        w.fits(&state, cell());
+        assert_eq!(w.paints(&state, cell())[0].scroll, 0.0);
+        // Attached again: at the top.
+        w.scroll(WIN, 2.0);
+        w.fits(&state, cell());
+        w.on_nvim(fit, &mut images);
+        assert_eq!(w.paints(&state, cell())[0].scroll, 0.0);
+        // Not fit, or raw: nvim scrolls it.
+        w.on_nvim(attach(), &mut images);
+        assert!(!w.scroll(WIN, 1.0));
+        assert!(!w.hits(&state, cell())[0].own_scroll);
     }
 
     #[test]

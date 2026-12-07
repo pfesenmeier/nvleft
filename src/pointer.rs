@@ -34,6 +34,8 @@ pub struct WindowDoc<'a> {
     pub area: Rect,
     pub scroll: f32,
     pub doc: &'a Document,
+    // nvright scrolls it, not nvim: see `Intent::DocScroll`.
+    pub own_scroll: bool,
 }
 
 // What is in the preview panel, when the geometry has one.
@@ -76,6 +78,12 @@ pub enum Intent {
     },
     PreviewScroll {
         dy: f32,
+    },
+    // Scroll the document drawn over window `win`, which nvright scrolls
+    // itself, by `rows` (up: negative).
+    DocScroll {
+        win: u64,
+        rows: f32,
     },
     // Zoom in (positive) or out by whole steps.
     Zoom(i32),
@@ -293,6 +301,16 @@ impl Pointer {
             width: cell_w,
             height: cell_h,
         } = layout.geometry.cell;
+        if let Some(doc) = self.doc_under(layout).filter(|d| d.own_scroll) {
+            let rows = match delta {
+                MouseScrollDelta::LineDelta(_, y) => -y * self.wheel_lines.1 as f32,
+                MouseScrollDelta::PixelDelta(p) => -p.y as f32 / cell_h,
+            };
+            if rows != 0.0 {
+                out.push(Intent::DocScroll { win: doc.win, rows });
+            }
+            return out;
+        }
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 (x as f64 * self.wheel_lines.0, y as f64 * self.wheel_lines.1)
@@ -470,6 +488,21 @@ impl Pointer {
     // The link under the pointer in a window drawn as Markdown, if that
     // window is the one drawn on top there.
     fn doc_link_at(&self, layout: &Layout) -> Option<(u64, String)> {
+        let doc = self.doc_under(layout)?;
+        let (x, y) = (
+            self.pos.0 as f32 - doc.area.x,
+            self.pos.1 as f32 - doc.area.y,
+        );
+        if x < 0.0 || y < 0.0 || x >= doc.area.w || y >= doc.area.h {
+            return None;
+        }
+        let url = doc.doc.link_at(x, y + doc.scroll)?;
+        Some((doc.win, url.to_string()))
+    }
+
+    // The window drawn as Markdown under the pointer, if it is the one drawn
+    // on top there.
+    fn doc_under<'l>(&self, layout: &'l Layout) -> Option<&'l WindowDoc<'l>> {
         if layout.docs.is_empty() {
             return None;
         }
@@ -481,16 +514,7 @@ impl Pointer {
             let grid = &state.grids[&id];
             row >= r && col >= c && row < r + grid.height() as i64 && col < c + grid.width() as i64
         })?;
-        let doc = layout.docs.iter().find(|d| d.grid == top)?;
-        let (x, y) = (
-            self.pos.0 as f32 - doc.area.x,
-            self.pos.1 as f32 - doc.area.y,
-        );
-        if x < 0.0 || y < 0.0 || x >= doc.area.w || y >= doc.area.h {
-            return None;
-        }
-        let url = doc.doc.link_at(x, y + doc.scroll)?;
-        Some((doc.win, url.to_string()))
+        layout.docs.iter().find(|d| d.grid == top)
     }
 
     fn update_link_cursor(&mut self, mods: Mods, layout: &Layout, out: &mut Vec<Intent>) {
@@ -865,6 +889,7 @@ mod tests {
                 },
                 scroll: 20.0,
                 doc: &doc,
+                own_scroll: false,
             }],
             ..layout(&s, true)
         };

@@ -265,19 +265,61 @@ function M.open_file(win, target)
   vim.cmd.edit(vim.fn.fnameescape(path))
 end
 
+-- The most of the editor's height a float attached with `fit` takes.
+M.fit_max = 0.5
+
 -- For the GUI. Sets the height of float `win`, attached with `fit`, to the
--- `rows` its document needs, as far as the editor has room.
+-- `rows` its document needs, as far as there is room on its side of the
+-- cursor, so it never covers it, and no more than `fit_max` of the editor.
+-- nvright scrolls what doesn't fit: see `scroll`.
 function M.fit(win, rows)
   local w = M.wins[win]
   if not (w and w.fit and api.nvim_win_is_valid(win)) then
     return
   end
-  if api.nvim_win_get_config(win).relative == '' then
+  local config = api.nvim_win_get_config(win)
+  if config.relative == '' then
     return
   end
   local border = inset(win)
-  local room = vim.o.lines - vim.o.cmdheight - border[1] - border[3]
-  api.nvim_win_set_config(win, { height = math.max(1, math.min(rows, room)) })
+  local edges = border[1] + border[3]
+  local editor = vim.o.lines - vim.o.cmdheight
+  -- Its outer top row, border included.
+  local top = api.nvim_win_get_position(win)[1]
+  local room
+  if (config.anchor or 'NW'):sub(1, 1) == 'S' then
+    -- Grows up from where its bottom is.
+    room = top + config.height
+  else
+    room = editor - top - edges
+  end
+  local most = math.max(1, math.floor(editor * M.fit_max) - edges)
+  api.nvim_win_set_config(win, { height = math.max(1, math.min(rows, room, most)) })
+end
+
+-- The float attached with `fit`, as hover is, drawn rendered in the current
+-- tab page, if there is one.
+function M.fit_window()
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local w = M.wins[win]
+    if w and w.fit and w.rendered then
+      return win
+    end
+  end
+end
+
+-- Scrolls the rendered document of float `win` (nil: `fit_window()`), which
+-- nvright scrolls itself, by `rows` (negative: up; default: half the float).
+-- Returns whether there was one to scroll.
+function M.scroll(win, rows)
+  win = win or M.fit_window()
+  local w = win and M.wins[win]
+  if not (w and w.fit and w.rendered and api.nvim_win_is_valid(win)) then
+    return false
+  end
+  rows = rows or math.max(1, math.floor(api.nvim_win_get_height(win) / 2))
+  notify('scroll', { win = win, rows = rows })
+  return true
 end
 
 -- For the GUI. Scrolls window `win` so that its line `line` (1-based) is at
