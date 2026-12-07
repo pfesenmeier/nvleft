@@ -33,6 +33,7 @@ pub struct Config {
     pub preview_width: f32,
     pub preview_font: Option<String>,
     pub preview_font_size: Option<f32>,
+    pub markdown_hover: bool,
     pub option_as_alt: OptionAsAlt,
     pub ime: Ime,
     pub system_background: bool,
@@ -132,6 +133,7 @@ impl Default for Config {
             preview_width: 0.45,
             preview_font: None,
             preview_font_size: None,
+            markdown_hover: true,
             option_as_alt: OptionAsAlt::Both,
             ime: Ime::Insert,
             system_background: false,
@@ -178,6 +180,7 @@ usage: nvright [options] [file...] [-- arguments for nvim]
   --preview-width <0.2-0.8>  width of the markdown preview panel (default: 0.45)
   --preview-font <family>    font of the preview (default: Segoe UI, Helvetica Neue on macOS)
   --preview-font-size <points> text size of the preview (default: the editor's)
+  --no-markdown-hover     draw LSP hover as Neovim's cells, not as rendered Markdown
   --ime <when>            insert | always | never: when an input method (Japanese,
                           Chinese, Korean, dead keys) composes text. insert = in
                           Insert, Replace and terminal mode and on the command line

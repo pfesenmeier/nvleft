@@ -273,6 +273,8 @@ impl ImagePipeline {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         textures: &[&ImageTexture],
+        // The index of the first texture's quad.
+        first: u32,
         scissor: [u32; 4],
     ) {
         if textures.is_empty() || scissor[2] == 0 || scissor[3] == 0 {
@@ -284,7 +286,7 @@ impl ImagePipeline {
         pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
         for (i, texture) in textures.iter().enumerate() {
             pass.set_bind_group(1, &texture.bind_group, &[]);
-            let i = i as u32;
+            let i = first + i as u32;
             pass.draw(0..4, i..i + 1);
         }
     }

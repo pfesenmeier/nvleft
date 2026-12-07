@@ -394,6 +394,15 @@ pub const OPTIONS: &[Opt] = &[
         show_opt,
     ),
     opt!(
+        "markdown-hover",
+        Kind::Bool,
+        Restart,
+        "LSP hover drawn as rendered Markdown",
+        markdown_hover,
+        parse_bool,
+        show
+    ),
+    opt!(
         "ime",
         Kind::Choice(Ime::NAMES),
         Ime,

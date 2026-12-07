@@ -114,11 +114,15 @@ struct TextFade {
     since: Instant,
 }
 
-// The preview pane's instances, prepared by the renderer, and where the pane is.
-pub struct PreviewInput<'a> {
+// A Markdown document's instances, prepared by the renderer relative to its
+// area's corner, and where it is drawn: right after grid `grid`, inside it,
+// or with no grid, last of all (the preview pane). Its pictures are drawn
+// between its rects and its glyphs.
+pub struct DocInput<'a> {
+    pub grid: Option<GridId>,
     pub rects: &'a [Instance],
     pub glyphs: &'a [Instance],
-    pub panel: Rect,
+    pub area: Rect,
 }
 
 // Everything a frame is planned from.
@@ -140,20 +144,13 @@ pub struct Input<'a> {
     pub opacity: f32,
     // Pictures drawn over the grids.
     pub ui: &'a [Instance],
-    pub preview: Option<PreviewInput<'a>>,
+    // Markdown documents. A picture marker gives a document's index here.
+    pub docs: &'a [DocInput<'a>],
     // The input method's text, drawn at the cursor.
     pub preedit: Option<&'a RowInstances>,
     // When the wallpaper was set, if there is one.
     pub wallpaper_since: Option<Instant>,
     pub now: Instant,
-}
-
-// The preview's place in the frame's instances.
-#[derive(Debug, Clone)]
-pub struct PreviewDraw {
-    pub rects: Range<u32>,
-    pub glyphs: Range<u32>,
-    pub panel: [u32; 4],
 }
 
 // What a frame draws, built again each frame. Some of it is also read after
@@ -170,7 +167,8 @@ pub struct Drawn {
     pub preedit_range: Range<u32>,
     // The cursor's cell: x, y, width, height.
     pub cursor_cell: Option<Rect>,
-    pub preview: Option<PreviewDraw>,
+    // Drawn after everything else: the preview pane.
+    pub last: Vec<Segment>,
 }
 
 impl Drawn {
@@ -183,7 +181,7 @@ impl Drawn {
         self.ui_range = 0..0;
         self.preedit_range = 0..0;
         self.cursor_cell = None;
-        self.preview = None;
+        self.last.clear();
     }
 }
 
@@ -264,18 +262,10 @@ impl Planner {
         self.drawn.instances.extend_from_slice(input.ui);
         self.drawn.instances.extend_from_slice(&self.drawn.mcursors);
         self.drawn.ui_range = ui_start..self.drawn.instances.len() as u32;
-        if let Some(preview) = &input.preview {
-            let start = self.drawn.instances.len() as u32;
-            self.drawn.instances.extend_from_slice(preview.rects);
-            let mid = self.drawn.instances.len() as u32;
-            self.drawn.instances.extend_from_slice(preview.glyphs);
-            let end = self.drawn.instances.len() as u32;
-            let r = preview.panel;
-            self.drawn.preview = Some(PreviewDraw {
-                rects: start..mid,
-                glyphs: mid..end,
-                panel: scissor(r.x, r.y, r.w, r.h),
-            });
+        for (i, doc) in input.docs.iter().enumerate() {
+            if doc.grid.is_none() {
+                push_doc(&mut self.drawn.instances, &mut self.drawn.last, i, doc);
+            }
         }
         if self.place_preedit(&input) {
             self.drawn.cursor_quad = None;
@@ -547,6 +537,7 @@ impl Planner {
                     range: start..self.drawn.instances.len() as u32,
                     scissor: None,
                     replace: false,
+                    pictures: None,
                 });
                 veil_drawn = true;
             }
@@ -558,6 +549,7 @@ impl Planner {
                         range: start..self.drawn.instances.len() as u32,
                         scissor: None,
                         replace: false,
+                        pictures: None,
                     });
                 }
                 continue;
@@ -595,6 +587,7 @@ impl Planner {
                     range: start..self.drawn.instances.len() as u32,
                     scissor: None,
                     replace: false,
+                    pictures: None,
                 });
             }
             if state
@@ -672,6 +665,7 @@ impl Planner {
                 range: start..self.drawn.instances.len() as u32,
                 scissor: (id != MAIN_GRID).then(|| scissor(ox, oy, gw, gh)),
                 replace: false,
+                pictures: None,
             });
 
             let mut row_offset = vec![0.0f32; grid.height()];
@@ -724,8 +718,14 @@ impl Planner {
                     range: start..self.drawn.instances.len() as u32,
                     scissor: Some(scissor(x0, y0, x1 - x0, y1 - y0)),
                     replace: false,
+                    pictures: None,
                 });
                 row_offset[top..bot].fill(offset);
+            }
+
+            let doc = (input.docs.iter().enumerate()).find(|(_, d)| d.grid == Some(id));
+            if let Some((i, doc)) = doc {
+                push_doc(&mut self.drawn.instances, &mut self.drawn.segments, i, doc);
             }
 
             let mut oy = oy;
@@ -771,7 +771,12 @@ impl Planner {
                 );
             }
 
-            if id == cursor.grid && cursor.row < grid.height() && cursor.col < grid.width() {
+            // Neovim's cursor means nothing over a document.
+            if id == cursor.grid
+                && doc.is_none()
+                && cursor.row < grid.height()
+                && cursor.col < grid.width()
+            {
                 let text = rows[cursor.row]
                     .fg
                     .iter()
@@ -1002,6 +1007,7 @@ fn push_scrollbar(
         range: start..instances.len() as u32,
         scissor: Some(scissor(x, y, w, h)),
         replace: false,
+        pictures: None,
     });
 }
 
@@ -1026,6 +1032,37 @@ pub fn shifted(inst: &Instance, dx: f32, dy: f32) -> Instance {
     Instance {
         pos: [inst.pos[0] + dx, inst.pos[1] + dy],
         ..*inst
+    }
+}
+
+// Draws a document over its area: its rects (the first covers the area in
+// the document's background), a marker for its pictures, then its glyphs.
+fn push_doc(
+    instances: &mut Vec<Instance>,
+    segments: &mut Vec<Segment>,
+    index: usize,
+    doc: &DocInput,
+) {
+    let Rect { x, y, w, h } = doc.area;
+    let clip = Some(scissor(x, y, w, h));
+    for (part, pictures) in [(doc.rects, Some(index as u32)), (doc.glyphs, None)] {
+        let start = instances.len() as u32;
+        instances.extend(part.iter().map(|i| shifted(i, x, y)));
+        segments.push(Segment {
+            range: start..instances.len() as u32,
+            scissor: clip,
+            replace: false,
+            pictures: None,
+        });
+        if pictures.is_some() {
+            let at = instances.len() as u32;
+            segments.push(Segment {
+                range: at..at,
+                scissor: clip,
+                replace: false,
+                pictures,
+            });
+        }
     }
 }
 
@@ -1108,6 +1145,7 @@ fn push_base(
         range: start..instances.len() as u32,
         scissor: Some(scissor(x, y, w, h)),
         replace: true,
+        pictures: None,
     });
 }
 
@@ -1200,6 +1238,7 @@ mod tests {
             batch.extend((0..5).map(|r| line(FLOAT, r, "menu")));
             batch.push(RedrawEvent::WinFloatPos {
                 grid: FLOAT,
+                win: 0,
                 row: 3,
                 col: 10,
                 zindex: 50,
@@ -1281,7 +1320,7 @@ mod tests {
                 background: 0,
                 opacity: 1.0,
                 ui: &[],
-                preview: None,
+                docs: &[],
                 preedit: None,
                 wallpaper_since: None,
                 now,
@@ -1395,6 +1434,69 @@ mod tests {
             animate: true,
         };
         planner.plan(frame.input(vec![scroll], Instant::now()));
+    }
+
+    #[test]
+    fn a_document_is_drawn_over_its_grid_and_under_higher_floats() {
+        const DOC_RGB: u32 = 0x00ff00;
+        let frame = Frame::new(editor((0, 0), true));
+        let rects = [Instance::solid(0.0, 0.0, 100.0, 40.0, DOC_RGB)];
+        let glyphs = [Instance {
+            kind: KIND_MASK,
+            ..Instance::solid(5.0, 5.0, 6.0, 12.0, DOC_RGB)
+        }];
+        let area = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        let docs = [
+            DocInput {
+                grid: Some(MAIN_GRID),
+                rects: &rects,
+                glyphs: &glyphs,
+                area,
+            },
+            // The pane: last of all.
+            DocInput {
+                grid: None,
+                rects: &rects,
+                glyphs: &glyphs,
+                area,
+            },
+        ];
+        let mut planner = Planner::new(Style::default());
+        let mut input = frame.input(Vec::new(), Instant::now());
+        input.docs = &docs;
+        let drawn = planner.plan(input);
+        let rgb = |i: &Instance| i.color & 0x00ff_ffff;
+        let segment_of = |color: u32| {
+            drawn.segments.iter().position(|s| {
+                (s.range.clone())
+                    .any(|i| rgb(&drawn.instances[i as usize]) == pack_rgb(color) & 0x00ff_ffff)
+            })
+        };
+        let main = segment_of(0xabcdef).unwrap();
+        let doc = segment_of(DOC_RGB).unwrap();
+        let float = segment_of(FLOAT_RGB).unwrap();
+        assert!(main < doc && doc < float, "{main} {doc} {float}");
+        // Moved to its area, and clipped to it.
+        let first = &drawn.instances[drawn.segments[doc].range.start as usize];
+        assert_eq!(first.pos, [10.0, 20.0]);
+        assert_eq!(drawn.segments[doc].scissor, Some([10, 20, 100, 40]));
+        // Its pictures go between its rects and its glyphs.
+        let marker = (drawn.segments.iter())
+            .position(|s| s.pictures == Some(0))
+            .unwrap();
+        assert!(doc < marker && marker < float);
+        assert!(drawn.segments[marker].range.is_empty());
+        assert_eq!(drawn.segments[marker].scissor, Some([10, 20, 100, 40]));
+        // Nvim's cursor is not drawn over it.
+        assert!(drawn.cursor_quad.is_none() && drawn.cursor_cell.is_none());
+        // The pane's document is drawn after everything else.
+        assert_eq!(drawn.last.len(), 3);
+        assert_eq!(drawn.last[1].pictures, Some(1));
     }
 
     #[test]

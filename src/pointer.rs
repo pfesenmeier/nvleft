@@ -1,7 +1,8 @@
 // Pointer routing: where a mouse press, move or wheel notch goes.
 //
 // A press is claimed, in order, by a scrollbar under the pointer, a link under
-// a Ctrl+click (Cmd on macOS), the preview panel, then nvim. The wheel zooms
+// a Ctrl+click (Cmd on macOS) or in a window drawn as Markdown, the preview
+// panel, then nvim. The wheel zooms
 // with the primary modifier held, scrolls the preview over the panel, and
 // otherwise sends whole notches to nvim. `Pointer` keeps the gesture state, reads
 // a `Layout` snapshot and returns `Intent`s, which App carries out.
@@ -9,10 +10,10 @@
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 
 use crate::editor::{EditorState, Layer, MAIN_GRID};
-use crate::geometry::{CellSize, Geometry, GridSize};
+use crate::geometry::{CellSize, Geometry, GridSize, Rect};
 use crate::input::Mods;
 use crate::links::Link;
-use crate::preview::layout::Document;
+use crate::markdown::layout::Document;
 
 // What the pointer reads of the window, taken fresh for each event.
 pub struct Layout<'a> {
@@ -21,6 +22,18 @@ pub struct Layout<'a> {
     pub geometry: Geometry,
     pub multigrid: bool,
     pub panel: Panel<'a>,
+    // The windows drawn as Markdown.
+    pub docs: Vec<WindowDoc<'a>>,
+}
+
+// A window drawn as Markdown: its document drawn over `area` of the window,
+// scrolled by `scroll` pixels.
+pub struct WindowDoc<'a> {
+    pub grid: u64,
+    pub win: u64,
+    pub area: Rect,
+    pub scroll: f32,
+    pub doc: &'a Document,
 }
 
 // What is in the preview panel, when the geometry has one.
@@ -50,6 +63,11 @@ pub enum Intent {
     FollowLink {
         grid: u64,
         link: Link,
+    },
+    // A link of the document drawn over window `win`.
+    FollowDocLink {
+        win: u64,
+        url: String,
     },
     // A click in the preview, in document coordinates.
     PreviewClick {
@@ -198,6 +216,13 @@ impl Pointer {
                     {
                         self.link_click = true;
                         out.push(Intent::FollowLink { grid, link });
+                        return out;
+                    }
+                    if !self.over_panel(layout)
+                        && let Some((win, url)) = self.doc_link_at(layout)
+                    {
+                        self.link_click = true;
+                        out.push(Intent::FollowDocLink { win, url });
                         return out;
                     }
                 }
@@ -442,6 +467,32 @@ impl Pointer {
         Some((grid, crate::links::at(&cells, c as usize)?))
     }
 
+    // The link under the pointer in a window drawn as Markdown, if that
+    // window is the one drawn on top there.
+    fn doc_link_at(&self, layout: &Layout) -> Option<(u64, String)> {
+        if layout.docs.is_empty() {
+            return None;
+        }
+        let (row, col) = self.cell(layout)?;
+        let (row, col) = (row as i64, col as i64);
+        let state = layout.state;
+        // Whatever the pointer takes, a float that does not.
+        let (top, ..) = state.draw_order().into_iter().rev().find(|&(id, r, c)| {
+            let grid = &state.grids[&id];
+            row >= r && col >= c && row < r + grid.height() as i64 && col < c + grid.width() as i64
+        })?;
+        let doc = layout.docs.iter().find(|d| d.grid == top)?;
+        let (x, y) = (
+            self.pos.0 as f32 - doc.area.x,
+            self.pos.1 as f32 - doc.area.y,
+        );
+        if x < 0.0 || y < 0.0 || x >= doc.area.w || y >= doc.area.h {
+            return None;
+        }
+        let url = doc.doc.link_at(x, y + doc.scroll)?;
+        Some((doc.win, url.to_string()))
+    }
+
     fn update_link_cursor(&mut self, mods: Mods, layout: &Layout, out: &mut Vec<Intent>) {
         let on_link = self.pressed.is_none()
             && if self.over_panel(layout) {
@@ -452,7 +503,8 @@ impl Pointer {
                         .is_some_and(|doc| doc.link_at(x, y).is_some())
                 })
             } else {
-                mods.primary() && self.link_at(layout).is_some()
+                (mods.primary() && self.link_at(layout).is_some())
+                    || self.doc_link_at(layout).is_some()
             };
         if on_link != self.on_link {
             self.on_link = on_link;
@@ -496,6 +548,7 @@ mod tests {
     fn win_pos(grid: u64, row: u64, col: u64, width: u64, height: u64) -> RedrawEvent {
         RedrawEvent::WinPos {
             grid,
+            win: 0,
             row,
             col,
             width,
@@ -534,6 +587,7 @@ mod tests {
             geometry: grid(40, 10),
             multigrid,
             panel: Panel::default(),
+            docs: Vec::new(),
         }
     }
 
@@ -781,5 +835,58 @@ mod tests {
         assert_eq!(mice(&drag), [("left", "drag", 0, 1, 29)]);
         let release = p.button(ElementState::Released, MouseButton::Left, no_mods(), &l);
         assert_eq!(mice(&release), [("left", "release", 0, 1, 29)]);
+    }
+
+    #[test]
+    fn a_click_on_a_link_in_a_markdown_window_follows_it() {
+        use crate::markdown::layout::Link as DocLink;
+        let s = split();
+        let doc = Document {
+            links: vec![DocLink {
+                x: 0.0,
+                y: 40.0,
+                w: 50.0,
+                h: 20.0,
+                url: "https://example.com".into(),
+            }],
+            ..Document::default()
+        };
+        // Grid 2 is the left half; its document starts a cell in, scrolled
+        // by 20 pixels: the link is on screen row 2.
+        let l = Layout {
+            docs: vec![WindowDoc {
+                grid: 2,
+                win: 1000,
+                area: Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 300.0,
+                    h: 160.0,
+                },
+                scroll: 20.0,
+                doc: &doc,
+            }],
+            ..layout(&s, true)
+        };
+        let mut p = Pointer::default();
+        let moved = p.moved(at(2, 2), no_mods(), &l);
+        assert!(moved.contains(&Intent::LinkCursor(true)), "{moved:?}");
+        let out = p.button(ElementState::Pressed, MouseButton::Left, no_mods(), &l);
+        assert_eq!(
+            out,
+            [Intent::FollowDocLink {
+                win: 1000,
+                url: "https://example.com".into()
+            }]
+        );
+        // Its release is not nvim's either.
+        assert!(
+            p.button(ElementState::Released, MouseButton::Left, no_mods(), &l)
+                .is_empty()
+        );
+        // Elsewhere in the window, a click goes to nvim.
+        p.moved(at(5, 5), no_mods(), &l);
+        let out = p.button(ElementState::Pressed, MouseButton::Left, no_mods(), &l);
+        assert!(!mice(&out).is_empty(), "{out:?}");
     }
 }

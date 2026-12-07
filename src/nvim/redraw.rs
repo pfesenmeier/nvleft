@@ -59,6 +59,8 @@ pub enum RedrawEvent {
     LineSpace(i64),
     WinPos {
         grid: GridId,
+        // The window's handle.
+        win: u64,
         row: u64,
         col: u64,
         width: u64,
@@ -66,6 +68,7 @@ pub enum RedrawEvent {
     },
     WinFloatPos {
         grid: GridId,
+        win: u64,
         row: i64,
         col: i64,
         zindex: i64,
@@ -287,9 +290,10 @@ fn parse_event(name: &str, tuple: Value) -> Result<RedrawEvent> {
         "set_title" => RedrawEvent::SetTitle(a.string()?),
         "win_pos" => {
             let grid = a.u64()?;
-            a.next()?;
+            let win = window_handle(&a.next()?);
             RedrawEvent::WinPos {
                 grid,
+                win,
                 row: a.u64()?,
                 col: a.u64()?,
                 width: a.u64()?,
@@ -298,7 +302,8 @@ fn parse_event(name: &str, tuple: Value) -> Result<RedrawEvent> {
         }
         "win_float_pos" => {
             let grid = a.u64()?;
-            for _ in 0..4 {
+            let win = window_handle(&a.next()?);
+            for _ in 0..3 {
                 a.next()?;
             }
             a.next()?;
@@ -307,6 +312,7 @@ fn parse_event(name: &str, tuple: Value) -> Result<RedrawEvent> {
             let compindex = a.i64()?;
             RedrawEvent::WinFloatPos {
                 grid,
+                win,
                 row: a.number()?,
                 col: a.number()?,
                 zindex,
@@ -685,13 +691,15 @@ mod tests {
 
     #[test]
     fn parses_multigrid_events() {
-        let win = Value::Ext(1, vec![0]);
+        // Window handles 1000 and 1001, as msgpack in an ext.
+        let win = Value::Ext(1, vec![0xcd, 0x03, 0xe8]);
+        let float = Value::Ext(1, vec![0xcd, 0x03, 0xe9]);
         let args = vec![
             Value::Array(vec![
                 v("win_pos"),
                 Value::Array(vec![
                     2.into(),
-                    win.clone(),
+                    win,
                     0.into(),
                     0.into(),
                     80.into(),
@@ -702,7 +710,7 @@ mod tests {
                 v("win_float_pos"),
                 Value::Array(vec![
                     4.into(),
-                    win,
+                    float,
                     v("NW"),
                     2.into(),
                     3.0.into(),
@@ -732,6 +740,7 @@ mod tests {
             out[0],
             RedrawEvent::WinPos {
                 grid: 2,
+                win: 1000,
                 row: 0,
                 col: 0,
                 width: 80,
@@ -742,6 +751,7 @@ mod tests {
             out[1],
             RedrawEvent::WinFloatPos {
                 grid: 4,
+                win: 1001,
                 row: 3,
                 col: 5,
                 zindex: 50,

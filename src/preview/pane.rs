@@ -6,31 +6,17 @@
 // events and carries out the `Effect`s it returns; the renderer paints what
 // `paint` gives it.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cosmic_text::fontdb::Database;
 
-use super::layout::{Document, Params};
-use super::{ImageSource, LinkTarget, Preview, PreviewEvent, PreviewMsg, Sink};
+use super::{Preview, PreviewEvent};
 use crate::geometry::{Geometry, Rect};
 use crate::images::ImageStore;
-use crate::kitty::Source;
+use crate::markdown::layout::{Document, Params};
+use crate::markdown::{DocKey, Engine, LinkTarget, Msg, Paint, Place};
 
-// How the preview's text looks: from the fonts, the zoom, the config and the
-// editor's colours. App gives it again whenever one of those may have changed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Look {
-    pub scale: f32,
-    // The preview's text size, in pixels.
-    pub size: f32,
-    pub family: Option<String>,
-    pub mono: Option<String>,
-    pub hinting: bool,
-    // The editor's default colours, for those the colorscheme leaves out.
-    pub fg: u32,
-    pub bg: u32,
-}
+pub use crate::markdown::Look;
 
 #[derive(Debug, PartialEq)]
 pub enum Effect {
@@ -44,14 +30,8 @@ pub enum Effect {
     OpenUrl(String),
 }
 
-// What the renderer draws: `doc` at `rect`, scrolled by `scroll` pixels.
-pub struct Paint<'a> {
-    pub rect: Rect,
-    pub doc: &'a Arc<Document>,
-    pub scroll: f32,
-}
-
 pub struct Pane {
+    engine: Engine,
     preview: Preview,
     // The pane's share of the window's width while it is open.
     width: f32,
@@ -65,9 +45,10 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(sink: Sink, width: f32) -> Self {
+    pub fn new(engine: Engine, width: f32) -> Self {
         Self {
-            preview: Preview::new(sink),
+            engine,
+            preview: Preview::new(),
             width,
             rect: None,
             look: None,
@@ -87,7 +68,7 @@ impl Pane {
     }
 
     pub fn doc(&self) -> Option<&Document> {
-        self.preview.doc.as_deref().filter(|_| self.is_open())
+        self.preview.laid().map(|d| &**d).filter(|_| self.is_open())
     }
 
     // The eased scroll position, in pixels from the document's top.
@@ -96,9 +77,10 @@ impl Pane {
     }
 
     pub fn paint(&self) -> Option<Paint<'_>> {
-        let doc = self.preview.doc.as_ref().filter(|_| self.is_open())?;
+        let doc = self.preview.laid().filter(|_| self.is_open())?;
         Some(Paint {
-            rect: self.rect?,
+            key: DocKey::Pane,
+            place: Place::Pane(self.rect?),
             doc,
             scroll: self.scroll,
         })
@@ -142,10 +124,10 @@ impl Pane {
         if !matches!(event, PreviewEvent::View { .. }) {
             self.stale = true;
         }
-        let epoch = self.preview.image_epoch;
+        let epoch = self.preview.doc.image_epoch;
         let toggled = self.preview.apply(event);
-        if epoch != self.preview.image_epoch || !self.is_open() {
-            images.clear_preview();
+        if epoch != self.preview.doc.image_epoch || !self.is_open() {
+            images.clear_preview(DocKey::Pane);
         }
         let mut out = vec![Effect::Redraw];
         if toggled {
@@ -155,55 +137,20 @@ impl Pane {
         out
     }
 
-    // A layout or a download, from the preview's threads.
-    pub fn on_msg(&mut self, msg: PreviewMsg, images: &mut ImageStore) -> Vec<Effect> {
-        match msg {
-            PreviewMsg::Laid(generation, doc) => {
-                let missing = doc.missing_images.clone();
-                if !self.preview.laid(generation, doc) {
-                    return vec![];
-                }
-                self.load_images(missing, images);
-            }
-            PreviewMsg::Downloaded { epoch, url, bytes } => {
-                if epoch != self.preview.image_epoch {
-                    return vec![];
-                }
-                match bytes {
-                    Ok(bytes) => images.load_preview(&url, Source::Data(bytes)),
-                    Err(err) => {
-                        log::warn!("preview: image {url} not downloaded: {err}");
-                        images.fail_preview(&url);
-                        self.stale = true;
-                    }
-                }
+    // A layout or a download, from the core's threads.
+    pub fn on_msg(&mut self, msg: Msg, images: &mut ImageStore) -> Vec<Effect> {
+        match self.preview.doc.on_msg(&self.engine, msg, images) {
+            None => vec![],
+            Some(stale) => {
+                self.stale |= stale;
+                vec![Effect::Redraw]
             }
         }
-        vec![Effect::Redraw]
     }
 
     // The image store learnt the size of one of the document's images.
     pub fn image_sized(&mut self) {
         self.stale = true;
-    }
-
-    // Starts loading the document's images that the store does not have yet.
-    fn load_images(&mut self, urls: Vec<String>, images: &mut ImageStore) {
-        images.set_fonts(|| self.preview.svg_fonts());
-        for url in urls {
-            if !images.want_preview(&url) {
-                continue;
-            }
-            match self.preview.image_source(&url) {
-                Some(ImageSource::File(path)) => images.load_preview(&url, Source::File(path)),
-                Some(ImageSource::Web(web)) => self.preview.download(url, web),
-                None => {
-                    log::info!("preview: unsupported image: {url}");
-                    images.fail_preview(&url);
-                    self.stale = true;
-                }
-            }
-        }
     }
 
     // Asks for a new layout if one of its inputs changed. `fonts` gives the
@@ -222,10 +169,11 @@ impl Pane {
             family: look.family.clone(),
             mono: look.mono.clone(),
             hinting: look.hinting,
-            theme: self.preview.theme(look.fg, look.bg),
-            images: images.preview_sizes(),
+            theme: look.theme,
+            images: images.preview_sizes(DocKey::Pane),
+            compact: false,
         };
-        self.preview.request_layout(params, fonts);
+        self.preview.doc.request_layout(&self.engine, params, fonts);
         self.stale = false;
     }
 
@@ -247,7 +195,7 @@ impl Pane {
         let Some(url) = doc.link_at(x, y) else {
             return vec![Effect::GotoLine(doc.line_at(y) + 1)];
         };
-        match super::link_target(url) {
+        match crate::markdown::link_target(url) {
             LinkTarget::Anchor(anchor) => {
                 let Some(target) = doc.target(&anchor) else {
                     return vec![];
@@ -294,7 +242,7 @@ impl Pane {
     // Closes the pane and drops its document and images, for a new server.
     pub fn reset(&mut self, images: &mut ImageStore) -> Vec<Effect> {
         self.preview.reset();
-        images.clear_preview();
+        images.clear_preview(DocKey::Pane);
         self.rect = None;
         self.stale = true;
         self.scroll = 0.0;
@@ -310,7 +258,9 @@ mod tests {
 
     use super::*;
     use crate::images::{Done, Job};
-    use crate::preview::layout::Link;
+    use crate::markdown::layout::Link;
+    use crate::markdown::layout::Theme;
+    use std::sync::Arc;
 
     const MS: Duration = Duration::from_millis(1);
     const EASE: Duration = Duration::from_millis(300);
@@ -326,7 +276,7 @@ mod tests {
         let log = jobs.clone();
         Fixture {
             // The tests hand layouts to the pane themselves.
-            pane: Pane::new(Arc::new(|_| {}), 0.5),
+            pane: Pane::new(Engine::new(Arc::new(|_| {})), 0.5),
             images: ImageStore::new(move |job| log.borrow_mut().push(job)),
             jobs,
         }
@@ -350,8 +300,7 @@ mod tests {
             family: None,
             mono: None,
             hinting: false,
-            fg: 0xffffff,
-            bg: 0,
+            theme: Theme::default(),
         }
     }
 
@@ -398,6 +347,14 @@ mod tests {
         }
     }
 
+    fn laid(generation: u64, doc: Document) -> Msg {
+        Msg::Laid {
+            key: DocKey::Pane,
+            generation,
+            doc: Arc::new(doc),
+        }
+    }
+
     fn fonts() -> (String, Database) {
         ("en-US".into(), Database::new())
     }
@@ -416,7 +373,7 @@ mod tests {
         }
 
         fn layouts(&self) -> u64 {
-            self.pane.preview.generation
+            self.pane.preview.doc.generation
         }
 
         // Opens `path` with the document `doc` laid out.
@@ -427,10 +384,7 @@ mod tests {
             self.nvim(view(1, 10, 100));
             self.layout();
             let generation = self.layouts();
-            self.pane.on_msg(
-                PreviewMsg::Laid(generation, Arc::new(doc())),
-                &mut self.images,
-            );
+            self.pane.on_msg(laid(generation, doc()), &mut self.images);
         }
 
         fn loads(&self) -> Vec<u64> {
@@ -472,7 +426,10 @@ mod tests {
         assert!(f.pane.paint().is_some());
         f.nvim(PreviewEvent::Open(false));
         assert_eq!(f.forgot(), 1);
-        assert!(f.images.want_preview("a.png"), "the image is not known");
+        assert!(
+            f.images.want_preview(DocKey::Pane, "a.png"),
+            "the image is not known"
+        );
     }
 
     #[test]
@@ -504,7 +461,7 @@ mod tests {
         f.nvim(text("/docs/b.md", "# b\n"));
         assert_eq!(f.pane.preview.manual_scroll, None);
         assert_eq!(f.forgot(), 1);
-        assert!(f.images.want_preview("a.png"));
+        assert!(f.images.want_preview(DocKey::Pane, "a.png"));
     }
 
     #[test]
@@ -594,8 +551,7 @@ mod tests {
         assert_eq!(f.layouts(), 3);
 
         // An image's size arrives: a new layout makes room for it.
-        f.pane
-            .on_msg(PreviewMsg::Laid(3, Arc::new(doc())), &mut f.images);
+        f.pane.on_msg(laid(3, doc()), &mut f.images);
         let serial = f.loads()[0];
         assert!(f.images.done(Done::Loaded(serial, Ok((40, 30)))));
         f.pane.image_sized();
@@ -610,15 +566,13 @@ mod tests {
         let mut f = fixture();
         f.open("/docs/a.md");
         assert_eq!(
-            f.pane.on_msg(
-                PreviewMsg::Laid(0, Arc::new(Document::default())),
-                &mut f.images
-            ),
+            f.pane.on_msg(laid(0, Document::default()), &mut f.images),
             []
         );
         assert_eq!(f.pane.doc().map(|d| d.height), Some(1000.0));
         f.nvim(text("/docs/b.md", "# b\n"));
-        let late = PreviewMsg::Downloaded {
+        let late = Msg::Downloaded {
+            key: DocKey::Pane,
             epoch: 0,
             url: "https://example.com/a.png".into(),
             bytes: Ok(vec![1, 2, 3]),

@@ -57,6 +57,8 @@ pub struct Params {
     pub hinting: bool,
     pub theme: Theme,
     pub images: HashMap<String, ImageSize>,
+    // Narrow margins, for a document inside a Neovim window.
+    pub compact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,12 +209,18 @@ pub fn layout(fs: &mut FontSystem, parsed: &Parsed, p: &Params) -> Document {
         p,
         links: &parsed.links,
         doc: Document::default(),
-        y: (em * 1.0).round(),
+        y: 0.0,
         em,
     };
-    let pad = (em * 1.5).round();
+    // Space above, at the sides and below, in ems.
+    let (top, side, bottom) = match p.compact {
+        true => (0.3, 0.6, 0.3),
+        false => (1.0, 1.5, 2.0),
+    };
+    l.y = (em * top).round();
+    let pad = (em * side).round();
     l.blocks(&parsed.blocks, pad, (p.width - 2.0 * pad).max(em * 4.0));
-    l.doc.height = l.y + em * 2.0;
+    l.doc.height = l.y + em * bottom;
     l.doc.background = p.theme.bg;
     l.doc.divider = p.theme.rule;
     l.doc.glyphs.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -1097,7 +1105,7 @@ fn only_images(spans: &[Span]) -> Option<Vec<&Span>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preview::parse::parse;
+    use crate::markdown::parse::parse;
 
     fn params(images: HashMap<String, ImageSize>) -> Params {
         Params {
@@ -1109,6 +1117,7 @@ mod tests {
             hinting: false,
             theme: Theme::default(),
             images,
+            compact: false,
         }
     }
 

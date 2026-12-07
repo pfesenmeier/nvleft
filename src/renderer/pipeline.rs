@@ -50,6 +50,9 @@ pub struct Segment {
     pub range: std::ops::Range<u32>,
     pub scissor: Option<[u32; 4]>,
     pub replace: bool,
+    // Marks where the pictures of document `n` of the frame are drawn, with
+    // `scissor`. Such a segment has no instances.
+    pub pictures: Option<u32>,
 }
 
 #[repr(C)]

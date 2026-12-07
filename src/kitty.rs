@@ -329,7 +329,7 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
     if is_svg {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        return crate::preview::decode_image(&bytes, 1, 1.0, None).map(|img| img.natural);
+        return crate::markdown::decode_image(&bytes, 1, 1.0, None).map(|img| img.natural);
     }
     image::ImageReader::open(path)
         .map_err(|e| e.to_string())?

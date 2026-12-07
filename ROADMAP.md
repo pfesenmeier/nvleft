@@ -57,6 +57,7 @@ Nothing here is a promise, and anything that makes typing slower or text worse w
 - [x] cursor trail, smooth scrolling, fade-in of typed text
 - [x] ext_multigrid with shadows under floats, `winblend`, backdrop
 - [x] markdown preview with images, tables, highlighted code
+- [x] LSP hover and plugin windows drawn as rendered Markdown
 - [x] translucent window with acrylic blur
 - [x] `:restart`
 - [x] images from `vim.ui.img` (Neovim 0.13)

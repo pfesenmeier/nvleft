@@ -14,6 +14,8 @@ mod jumplist;
 mod kitty;
 mod latency;
 mod links;
+mod markdown;
+mod mdwin;
 mod nvim;
 mod os_events;
 mod pacing;
@@ -81,6 +83,7 @@ fn main() -> Result<()> {
         nvim::LuaFeatures {
             ui_img: config.ui_img,
             multicursor: config.multicursor,
+            markdown_hover: config.markdown_hover,
         },
         cols,
         rows,

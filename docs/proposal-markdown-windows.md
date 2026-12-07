@@ -1,6 +1,8 @@
 # Proposal: Markdown drawn in Neovim windows
 
-Status: proposed. Written at `c6ddd9b`. Line numbers are from that commit.
+Status: implemented (steps 1 to 6). Written at `c6ddd9b`. Line numbers are
+from that commit. See "As built" at the end for where the implementation
+differs from this proposal.
 
 ## Summary
 
@@ -233,3 +235,23 @@ new path. User-visible work starts at step 4.
 - Rendering non-Markdown filetypes.
 - Changing the side preview's behaviour. It only moves onto the shared code
   in steps 1 and 3.
+
+## As built
+
+- **The view comes from the redraw events.** A window's scroll follows the
+  `win_viewport` events nvright already receives for every window
+  (`EditorState::viewports`), so the Lua sends no `view` message.
+- **Shared Lua as its own extension.** `src/markdown/markdown.lua` is the
+  "markdown core" extension, installed before the preview and `mdwin`. It sends
+  the theme as `nvright_md_theme` at install and on `ColorScheme` (and again
+  when the preview opens); the preview no longer sends `theme` itself. The
+  colours live in the session, and both adapters receive a `Theme` in their
+  `Look`.
+- **Images are kept per document.** The image store keys Markdown images by
+  `(DocKey, url)`, so the pane and each window load, size and forget their own.
+- **Compact layout.** Window documents use narrow margins
+  (`Params::compact`), since Neovim sized the window for the raw text.
+- **`#heading` links** scroll the window through
+  `_G.nvright_markdown.show_line(win, line)`, which moves the window's cursor
+  to the heading's line and puts it at the top.
+- **Not done:** pictures in a float that is fading in do not rise with it.
