@@ -18,7 +18,7 @@ api.nvim_create_autocmd('FileType', {
     end
     for _, win in ipairs(vim.fn.win_findbuf(ev.buf)) do
       if vim.w[win]['textDocument/hover'] ~= nil then
-        pcall(md.attach, win)
+        pcall(md.attach, win, { fit = true })
       end
     end
   end,

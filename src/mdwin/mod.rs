@@ -15,7 +15,7 @@ use rmpv::Value;
 use crate::editor::EditorState;
 use crate::geometry::{CellSize, Rect};
 use crate::images::ImageStore;
-use crate::markdown::layout::Params;
+use crate::markdown::layout::{Document, Params};
 use crate::markdown::parse::Highlight;
 use crate::markdown::{self, Doc, DocKey, Engine, Look, Msg, Paint, Place};
 use crate::nvim::redraw::GridId;
@@ -43,11 +43,17 @@ pub const OPEN_FILE: &str = "_G.nvright_markdown.open_file(...)";
 // Scrolls window `win` to a line (1-based): a link to one of its headings.
 pub const SHOW_LINE: &str = "_G.nvright_markdown.show_line(...)";
 
+// Sets the height of window `win`, attached with `fit`, to the rows its
+// document needs.
+pub const FIT: &str = "_G.nvright_markdown.fit(...)";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    // Attached, or attached again: rendered.
+    // Attached, or attached again: rendered. `fit`: the window's height
+    // follows its document, as for hover.
     Attach {
         win: u64,
+        fit: bool,
     },
     Text {
         win: u64,
@@ -81,7 +87,10 @@ pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
     let string = |key: &str| get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let win = get("win").and_then(Value::as_u64)?;
     Some(match kind.as_str()? {
-        "attach" => Event::Attach { win },
+        "attach" => Event::Attach {
+            win,
+            fit: get("fit").and_then(Value::as_bool).unwrap_or(false),
+        },
         "text" => {
             let mut inset = [0u16; 4];
             if let Some(values) = get("inset").and_then(Value::as_array) {
@@ -118,6 +127,9 @@ struct Window {
     inset: [u16; 4],
     // Whether its grid was seen: once it is gone, so is the document.
     placed: bool,
+    // Its height follows its document, and the rows asked for last.
+    fit: bool,
+    asked: Option<u32>,
 }
 
 // The attached windows and their documents.
@@ -125,6 +137,9 @@ pub struct MarkdownWindows {
     engine: Engine,
     windows: HashMap<u64, Window>,
     look: Option<Look>,
+    // Drawn over a rendered window until its first layout, so its raw cells
+    // don't show and then jump to the document.
+    blank: Option<Arc<Document>>,
 }
 
 impl MarkdownWindows {
@@ -133,6 +148,7 @@ impl MarkdownWindows {
             engine,
             windows: HashMap::new(),
             look: None,
+            blank: None,
         }
     }
 
@@ -141,20 +157,29 @@ impl MarkdownWindows {
     }
 
     pub fn set_look(&mut self, look: Look) {
+        self.blank = Some(Arc::new(Document {
+            background: look.theme.bg,
+            divider: look.theme.rule,
+            ..Document::default()
+        }));
         self.look = Some(look);
     }
 
     // A notification from the nvim-side Lua. Returns whether to redraw.
     pub fn on_nvim(&mut self, event: Event, images: &mut ImageStore) -> bool {
         match event {
-            Event::Attach { win } => {
+            Event::Attach { win, fit } => {
                 let window = self.windows.entry(win).or_insert_with(|| Window {
                     doc: Doc::new(DocKey::Window(win)),
                     rendered: true,
                     inset: [0; 4],
                     placed: false,
+                    fit,
+                    asked: None,
                 });
                 window.rendered = true;
+                window.fit = fit;
+                window.asked = None;
                 true
             }
             Event::Rendered { win, on } => match self.windows.get_mut(&win) {
@@ -249,11 +274,39 @@ impl MarkdownWindows {
         }
     }
 
+    // The windows attached with `fit` whose height isn't what their
+    // document needs, with the rows it needs. Each height is asked for once.
+    pub fn fits(&mut self, state: &EditorState, cell: CellSize) -> Vec<(u64, u32)> {
+        let mut out = Vec::new();
+        for (&win, window) in &mut self.windows {
+            if !(window.fit && window.rendered) {
+                continue;
+            }
+            let (Some(grid), Some(doc)) = (state.grid_for_win(win), &window.doc.laid) else {
+                continue;
+            };
+            let Some(g) = state.grids.get(&grid) else {
+                continue;
+            };
+            let [top, _, bottom, _] = window.inset;
+            let rows = g.height().saturating_sub(top as usize + bottom as usize) as u32;
+            let wanted = ((doc.height / cell.height).ceil() as u32).max(1);
+            if wanted != rows && window.asked != Some(wanted) {
+                window.asked = Some(wanted);
+                out.push((win, wanted));
+            }
+        }
+        out
+    }
+
     // What the renderer draws over the grids.
     pub fn paints<'a>(&'a self, state: &EditorState, cell: CellSize) -> Vec<Paint<'a>> {
         let mut out = Vec::new();
         for (&win, window) in &self.windows {
-            let (Some(grid), Some(doc)) = (state.grid_for_win(win), &window.doc.laid) else {
+            let Some(grid) = state.grid_for_win(win) else {
+                continue;
+            };
+            let Some(doc) = window.doc.laid.as_ref().or(self.blank.as_ref()) else {
                 continue;
             };
             // A raw window is drawn as an ordinary grid.
@@ -428,7 +481,10 @@ mod tests {
     }
 
     fn attach() -> Event {
-        Event::Attach { win: WIN }
+        Event::Attach {
+            win: WIN,
+            fit: false,
+        }
     }
 
     fn laid(windows: &mut MarkdownWindows, doc: Document, images: &mut ImageStore) {
@@ -453,7 +509,24 @@ mod tests {
             Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
         };
         let attach = parse_notification(vec!["attach".into(), map(vec![("win", 1000.into())])]);
-        assert_eq!(attach, Some(Event::Attach { win: 1000 }));
+        assert_eq!(
+            attach,
+            Some(Event::Attach {
+                win: 1000,
+                fit: false
+            })
+        );
+        let fit = parse_notification(vec![
+            "attach".into(),
+            map(vec![("win", 1000.into()), ("fit", true.into())]),
+        ]);
+        assert_eq!(
+            fit,
+            Some(Event::Attach {
+                win: 1000,
+                fit: true
+            })
+        );
         let raw = parse_notification(vec![
             "rendered".into(),
             map(vec![("win", 1000.into()), ("on", false.into())]),
@@ -594,6 +667,80 @@ mod tests {
     }
 
     #[test]
+    fn a_rendered_window_is_blank_until_its_first_layout() {
+        let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
+        w.on_nvim(attach(), &mut images);
+        w.on_nvim(text([1; 4]), &mut images);
+        let state = editor(0, 10);
+        // No look yet, nothing to draw it with: the cells show.
+        assert!(w.paints(&state, cell()).is_empty());
+        w.set_look(look());
+        w.layout(&state, cell(), &mut images, fonts);
+        // Laid out on another thread: a blank page in the meantime.
+        let paints = w.paints(&state, cell());
+        assert_eq!(paints.len(), 1);
+        assert!(paints[0].doc.glyphs.is_empty());
+        assert_eq!(paints[0].doc.background, look().theme.bg);
+        // Raw: the cells, even before the layout.
+        w.on_nvim(
+            Event::Rendered {
+                win: WIN,
+                on: false,
+            },
+            &mut images,
+        );
+        assert!(w.paints(&state, cell()).is_empty());
+        w.on_nvim(Event::Rendered { win: WIN, on: true }, &mut images);
+        let doc = Document {
+            height: 10.0,
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        assert_eq!(w.paints(&state, cell())[0].doc.height, 10.0);
+    }
+
+    #[test]
+    fn a_fit_window_asks_once_for_the_rows_its_document_needs() {
+        let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
+        w.on_nvim(
+            Event::Attach {
+                win: WIN,
+                fit: true,
+            },
+            &mut images,
+        );
+        w.on_nvim(text([1; 4]), &mut images);
+        w.set_look(look());
+        let state = editor(0, 10);
+        w.layout(&state, cell(), &mut images, fonts);
+        // Not laid out yet: nothing to fit.
+        assert!(w.fits(&state, cell()).is_empty());
+        // 8 rows inside the border; the document needs 250 / 20 -> 13.
+        let doc = Document {
+            height: 250.0,
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        assert_eq!(w.fits(&state, cell()), vec![(WIN, 13)]);
+        assert!(w.fits(&state, cell()).is_empty(), "asked once");
+        // A document that fits the 8 rows asks for nothing.
+        let doc = Document {
+            height: 160.0,
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        assert!(w.fits(&state, cell()).is_empty());
+        // Without `fit`, as for slides: never.
+        w.on_nvim(attach(), &mut images);
+        let doc = Document {
+            height: 250.0,
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        assert!(w.fits(&state, cell()).is_empty());
+    }
+
+    #[test]
     fn finds_the_line_of_a_heading() {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
         w.on_nvim(attach(), &mut images);
@@ -654,7 +801,8 @@ mod tests {
             doc: Arc::new(Document::default()),
         };
         assert!(!w.on_msg(other, &mut images));
-        assert!(w.paints(&editor(0, 10), cell()).is_empty());
+        // Neither kept: still the blank page.
+        assert!(w.windows[&WIN].doc.laid.is_none());
     }
 
     impl Window {
