@@ -402,28 +402,7 @@ impl Planner {
     }
 
     fn open_floats(&mut self, order: &[Placed], state: &EditorState, now: Instant) {
-        let eligible: Vec<(GridId, CellRect)> = order
-            .iter()
-            .filter(|(id, _, _)| {
-                state
-                    .placements
-                    .get(id)
-                    .is_some_and(|p| p.shadow && p.mouse && matches!(p.layer, Layer::Float { .. }))
-            })
-            .filter_map(|&(id, row, col)| {
-                let g = state.grids.get(&id)?;
-                let (width, height) = (g.width() as i64, g.height() as i64);
-                Some((
-                    id,
-                    CellRect {
-                        row,
-                        col,
-                        width,
-                        height,
-                    },
-                ))
-            })
-            .collect();
+        let eligible = decorated_floats(order, state);
         self.motion
             .float_since
             .retain(|id, _| eligible.iter().any(|(e, _)| e == id));
@@ -469,15 +448,7 @@ impl Planner {
         let cursor = state.cursor;
         let mut cursor_at: Option<(f32, f32, f32, Vec<Instance>)> = None;
 
-        let main_size = state.grids.get(&MAIN_GRID).map(|g| (g.width(), g.height()));
-        let is_plugin_backdrop = |id: GridId| {
-            id != cursor.grid
-                && state
-                    .placements
-                    .get(&id)
-                    .is_some_and(|p| !p.mouse && matches!(p.layer, Layer::Float { .. }))
-                && main_size == state.grids.get(&id).map(|g| (g.width(), g.height()))
-        };
+        let is_plugin_backdrop = |id: GridId| is_plugin_backdrop(state, id);
         let plugin_backdrop = order.iter().any(|&(id, _, _)| is_plugin_backdrop(id));
         let in_float = state
             .placements
@@ -497,28 +468,7 @@ impl Planner {
         let mut veil_drawn = false;
 
         let shadowed: Vec<(GridId, CellRect)> = if self.style.floating_shadow {
-            order
-                .iter()
-                .filter(|&&(id, _, _)| {
-                    state
-                        .placements
-                        .get(&id)
-                        .is_some_and(|p| p.shadow && p.mouse && !is_plugin_backdrop(id))
-                })
-                .map(|&(id, row, col)| {
-                    let g = &state.grids[&id];
-                    let (width, height) = (g.width() as i64, g.height() as i64);
-                    (
-                        id,
-                        CellRect {
-                            row,
-                            col,
-                            width,
-                            height,
-                        },
-                    )
-                })
-                .collect()
+            decorated_floats(order, state)
         } else {
             Vec::new()
         };
@@ -1066,6 +1016,47 @@ fn push_doc(
     }
 }
 
+// A float the size of the editor that the mouse can't use, and without the
+// cursor: a plugin darkening what is behind its window.
+fn is_plugin_backdrop(state: &EditorState, id: GridId) -> bool {
+    let size = |id: &GridId| state.grids.get(id).map(|g| (g.width(), g.height()));
+    id != state.cursor.grid
+        && state
+            .placements
+            .get(&id)
+            .is_some_and(|p| !p.mouse && matches!(p.layer, Layer::Float { .. }))
+        && size(&id) == size(&MAIN_GRID)
+}
+
+// The floats that get a shadow and fade in, in draw order: those the mouse
+// can use, and those it can't that touch one, such as a border or title a
+// plugin draws in a window of its own around the one with the text.
+fn decorated_floats(order: &[Placed], state: &EditorState) -> Vec<(GridId, CellRect)> {
+    let floats: Vec<(GridId, CellRect, bool)> = order
+        .iter()
+        .filter_map(|&(id, row, col)| {
+            let p = state.placements.get(&id)?;
+            if !p.shadow || !matches!(p.layer, Layer::Float { .. }) || is_plugin_backdrop(state, id)
+            {
+                return None;
+            }
+            let g = state.grids.get(&id)?;
+            let rect = CellRect {
+                row,
+                col,
+                width: g.width() as i64,
+                height: g.height() as i64,
+            };
+            Some((id, rect, p.mouse))
+        })
+        .collect();
+    floats
+        .iter()
+        .filter(|(_, rect, mouse)| *mouse || floats.iter().any(|(_, r, m)| *m && r.touches(rect)))
+        .map(|&(id, rect, _)| (id, rect))
+        .collect()
+}
+
 fn push_rows(out: &mut Vec<Instance>, dx: f32, rows: &[(f32, &RowInstances)]) {
     for (y, row) in rows {
         out.extend(row.bg.iter().map(|inst| shifted(inst, dx, *y)));
@@ -1530,6 +1521,54 @@ mod tests {
         let groups = group_touching(&[input, list, far, preview]);
         assert_eq!(groups, vec![vec![input, list, preview], vec![far]]);
         assert!(!rect(0, 0, 2, 2).touches(&rect(3, 0, 2, 2)));
+    }
+
+    #[test]
+    fn a_border_window_shares_the_shadow_of_its_float() {
+        // A 40x10 editor with a backdrop over all of it, a border window
+        // around the text window, and a float on its own away from both.
+        // Only the text window takes the mouse.
+        let mut s = EditorState::default();
+        let mut batch = vec![RedrawEvent::GridResize {
+            grid: MAIN_GRID,
+            width: 40,
+            height: 10,
+        }];
+        let floats = [
+            (2, (40, 10), (0, 0), 45, false),
+            (3, (20, 6), (2, 5), 49, false),
+            (4, (16, 4), (3, 7), 50, true),
+            (5, (4, 1), (9, 30), 50, false),
+        ];
+        for (grid, (width, height), (row, col), zindex, mouse) in floats {
+            batch.push(RedrawEvent::GridResize {
+                grid,
+                width,
+                height,
+            });
+            batch.push(RedrawEvent::WinFloatPos {
+                grid,
+                win: 0,
+                row,
+                col,
+                zindex,
+                compindex: grid as i64,
+                mouse,
+            });
+        }
+        batch.push(RedrawEvent::GridCursorGoto {
+            grid: 4,
+            row: 0,
+            col: 0,
+        });
+        batch.push(RedrawEvent::Flush);
+        assert!(s.apply(&batch).is_some());
+
+        let ids: Vec<GridId> = decorated_floats(&s.draw_order(), &s)
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![3, 4]);
     }
 
     #[test]

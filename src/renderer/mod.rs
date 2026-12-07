@@ -121,7 +121,10 @@ impl Renderer {
     ) -> Result<Self> {
         let scale = window.scale_factor();
         let transparent = config.opacity < 1.0;
-        let gpu = Gpu::new(window, config.present_mode, transparent, config.hidden)?;
+        let record = crate::snapshot::Recorder::from_env();
+        // Snapshots and recording copy frames out of the surface
+        let readable = config.hidden || record.is_some();
+        let gpu = Gpu::new(window, config.present_mode, transparent, readable)?;
         let font_system = font_system
             .join()
             .map_err(|_| anyhow::anyhow!("loading the fonts failed"))?;
@@ -158,7 +161,7 @@ impl Renderer {
             background: (r as u32) << 16 | (g as u32) << 8 | b as u32,
             opacity: config.opacity,
             snapshot: None,
-            record: crate::snapshot::Recorder::from_env(),
+            record,
             cursor_pipeline,
             ui_images: Vec::new(),
             last_present: None,

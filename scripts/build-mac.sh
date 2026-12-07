@@ -95,10 +95,13 @@ plutil -lint "$app/Contents/Info.plist" >&2
 if $install; then
     mkdir -p ~/Applications
     rm -rf ~/Applications/nvright.app
-    cp -R "$app" ~/Applications/
+    lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    # Moved, not copied, and the build's path forgotten, so Spotlight and
+    # Launchpad list one nvright, not one per build.
+    "$lsregister" -u "$PWD/$app" 2>/dev/null || true
+    mv "$app" ~/Applications/
     # Register the document types and the nvright:// scheme with Launch Services.
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-        -f ~/Applications/nvright.app
+    "$lsregister" -f ~/Applications/nvright.app
     # A script, not a symlink, so macOS finds the app bundle from the real path.
     bin=${NVRIGHT_BIN:-$HOME/.local/bin}
     mkdir -p "$bin"
