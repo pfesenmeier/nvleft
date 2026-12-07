@@ -48,7 +48,8 @@ A new extension, `src/mdwin/mdwin.lua`, installs:
 ```lua
 -- Draw window `win` as rendered Markdown, until it closes or shows another
 -- buffer. `path`: the file relative images and links are relative to;
--- default: the buffer's name.
+-- default: the buffer's name. Calling it again on an attached window makes it
+-- rendered again, as if just attached.
 _G.nvright_markdown.attach(win, { path = nil })
 ```
 

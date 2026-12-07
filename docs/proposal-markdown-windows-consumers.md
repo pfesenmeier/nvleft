@@ -18,7 +18,8 @@ if md then md.attach(win, { path = file }) end
 ```
 
 - `attach(win, opts)` hands `win` to the GUI until the window closes or
-  shows another buffer. There is no `detach`.
+  shows another buffer. There is no `detach`. Calling it again on an attached
+  window makes it rendered again, as if just attached.
 - `opts.path`, the only option: the file that relative images and links are
   relative to. Default: the buffer's name.
 - The window is **rendered** (drawn by the GUI) or **raw** (Neovim's cells,
@@ -114,8 +115,10 @@ it fits. A long code line or a wide table scrolls with the window.
 
 ## slidedeck.nvim
 
-In `lua/slidedeck.lua`, right after the slide window is opened in
-`Slidedeck.open()` (`state.win = vim.api.nvim_open_win(...)`, line 240):
+In `lua/slidedeck.lua`, at the end of `Slidedeck.open()`, after `H.render()`
+(line 258). That covers both of its cases: a new window, and an open one it
+moves the cursor into with `nvim_set_current_win`. That move is an enter, so
+without the second `attach` the slide would turn raw:
 
 ```lua
 -- In nvright, the slides are drawn by the GUI as rendered Markdown
@@ -139,6 +142,9 @@ Nothing else changes:
 - Going to another float while presenting (a picker, say) and back counts as
   entering, so the slide turns raw. `<Tab>` brings it back. Accepted, to keep
   rule 2 one sentence.
+- Going to a non-floating window closes the deck (slidedeck's `WinEnter`
+  autocmd), and its buffer is wiped. `:Slidedeck` again opens a new window on
+  the same slide, attached afresh, so it is rendered.
 - For a room: fullscreen, then Ctrl + in nvright to make the text bigger.
 
 Tests in `tests/test_slidedeck.lua`:
