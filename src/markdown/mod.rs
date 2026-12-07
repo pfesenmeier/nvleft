@@ -494,7 +494,7 @@ fn worker(locale: String, db: Database, rx: Receiver<Job>, sink: Sink) {
         let job = pending.remove(0);
         let started = std::time::Instant::now();
         let parsed = parse::parse(&job.text, &job.highlights);
-        let doc = fitted_layout(&mut fs, &parsed, &job.params);
+        let doc = layout::layout(&mut fs, &parsed, &job.params);
         log::debug!(
             "markdown: layout of {} bytes in {:?} ({} glyphs)",
             job.text.len(),
@@ -507,49 +507,6 @@ fn worker(locale: String, db: Database, rx: Receiver<Job>, sink: Sink) {
             doc: Arc::new(doc),
         });
     }
-}
-
-// Lays the document out at `params.size`, or with `fit_height`, at the
-// largest size no larger than that at which it fits, down to a floor.
-fn fitted_layout(fs: &mut FontSystem, parsed: &parse::Parsed, params: &Params) -> Document {
-    let doc = layout::layout(fs, parsed, params);
-    let Some(height) = params.fit_height else {
-        return doc;
-    };
-    fit(params.size, height, doc, |size| {
-        let params = Params {
-            size,
-            ..params.clone()
-        };
-        layout::layout(fs, parsed, &params)
-    })
-}
-
-// The search behind `fitted_layout`: `full` was laid out at `size`.
-fn fit(size: f32, height: f32, full: Document, mut lay: impl FnMut(f32) -> Document) -> Document {
-    if full.height <= height {
-        return full;
-    }
-    let floor = (size * 0.3).max(6.0).min(size);
-    let smallest = lay(floor);
-    if smallest.height > height {
-        return smallest;
-    }
-    // The largest size known to fit, and the smallest known not to.
-    let (mut lo, mut hi, mut best) = (floor, size, smallest);
-    while hi - lo > 0.5 {
-        let mid = ((lo + hi) / 2.0 * 2.0).round() / 2.0;
-        if mid <= lo || mid >= hi {
-            break;
-        }
-        let doc = lay(mid);
-        if doc.height <= height {
-            (lo, best) = (mid, doc);
-        } else {
-            hi = mid;
-        }
-    }
-    best
 }
 
 const MAX_DOWNLOAD: u64 = 20 << 20;
@@ -781,7 +738,6 @@ mod tests {
                 theme: Theme::default(),
                 images: HashMap::new(),
                 compact: false,
-                fit_height: None,
             },
         };
         let mut pending = Vec::new();
@@ -798,29 +754,6 @@ mod tests {
                 (DocKey::Window(1001), 1)
             ]
         );
-    }
-
-    #[test]
-    fn fit_finds_the_largest_size_that_fits() {
-        // A document whose height is ten times its text size.
-        let at = |size: f32| Document {
-            height: size * 10.0,
-            ..Document::default()
-        };
-        let tries = std::cell::Cell::new(0);
-        let lay = |size: f32| {
-            tries.set(tries.get() + 1);
-            at(size)
-        };
-        // Fits already.
-        assert_eq!(fit(20.0, 300.0, at(20.0), lay).height, 200.0);
-        assert_eq!(tries.get(), 0);
-        // 120 pixels high: 12 pixels of text, at most.
-        let doc = fit(20.0, 120.0, at(20.0), lay);
-        assert!(doc.height <= 120.0 && doc.height >= 115.0, "{}", doc.height);
-        assert!(tries.get() < 8, "{}", tries.get());
-        // Too small for the floor: the floor.
-        assert_eq!(fit(20.0, 10.0, at(20.0), at).height, 60.0);
     }
 
     #[test]

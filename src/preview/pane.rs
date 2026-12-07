@@ -172,7 +172,6 @@ impl Pane {
             theme: look.theme,
             images: images.preview_sizes(DocKey::Pane),
             compact: false,
-            fit_height: None,
         };
         self.preview.doc.request_layout(&self.engine, params, fonts);
         self.stale = false;

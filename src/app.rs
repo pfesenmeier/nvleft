@@ -133,8 +133,6 @@ struct Session {
     cell: Synced<CellSize>,
     // The error count on the badge, to draw attention when it rises.
     errors: u64,
-    // Whether LSP hover is drawn as Markdown, as nvim has been told.
-    hover: Synced<bool>,
     // The colours of Markdown documents, from the colorscheme.
     markdown_colors: HashMap<String, u32>,
 }
@@ -508,12 +506,6 @@ impl App {
             self.send(NvimCommand::Lua(
                 "vim.g.nvright_cell = { ... }".into(),
                 vec![cell.width.into(), cell.height.into()],
-            ));
-        }
-        if let Some(on) = self.session.hover.update(self.config.markdown_hover) {
-            self.send(NvimCommand::Lua(
-                crate::mdwin::SET_HOVER.into(),
-                vec![on.into()],
             ));
         }
         self.update_markdown(geometry.cell);
@@ -997,9 +989,15 @@ impl App {
                     crate::mdwin::OPEN_FILE.into(),
                     vec![win.into(), path.into()],
                 )),
-                markdown::LinkTarget::Anchor(_) | markdown::LinkTarget::Unsupported => {
-                    log::info!("mdwin: link not followed: {url}")
+                markdown::LinkTarget::Anchor(anchor) => {
+                    if let Some(line) = self.windows.anchor_line(win, &anchor) {
+                        self.send(NvimCommand::Lua(
+                            crate::mdwin::SHOW_LINE.into(),
+                            vec![win.into(), line.into()],
+                        ))
+                    }
                 }
+                markdown::LinkTarget::Unsupported => log::info!("mdwin: link not followed: {url}"),
             },
             Intent::PreviewClick { x, y } => {
                 let effects = self.pane.click(x, y);

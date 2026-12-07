@@ -396,7 +396,7 @@ pub const OPTIONS: &[Opt] = &[
     opt!(
         "markdown-hover",
         Kind::Bool,
-        Preview,
+        Restart,
         "LSP hover drawn as rendered Markdown",
         markdown_hover,
         parse_bool,

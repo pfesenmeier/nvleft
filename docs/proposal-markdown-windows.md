@@ -1,8 +1,8 @@
 # Proposal: Markdown drawn in Neovim windows
 
-Status: implemented (steps 1 to 7, apart from the wheel in step 7). Written at
-`c6ddd9b`. Line numbers are from that commit. See "As built" at the end for
-where the implementation differs from this proposal.
+Status: implemented (steps 1 to 6). Written at `c6ddd9b`. Line numbers are
+from that commit. See "As built" at the end for where the implementation
+differs from this proposal.
 
 ## Summary
 
@@ -238,9 +238,9 @@ new path. User-visible work starts at step 4.
 
 ## As built
 
-- **The view comes from the redraw events.** The scroll of a `fit = 'scroll'`
-  window follows the `win_viewport` events nvright already receives for every
-  window (`EditorState::viewports`), so the Lua sends no `view` message.
+- **The view comes from the redraw events.** A window's scroll follows the
+  `win_viewport` events nvright already receives for every window
+  (`EditorState::viewports`), so the Lua sends no `view` message.
 - **Shared Lua as its own extension.** `src/markdown/markdown.lua` is the
   "markdown core" extension, installed before the preview and `mdwin`. It sends
   the theme as `nvright_md_theme` at install and on `ColorScheme` (and again
@@ -251,16 +251,7 @@ new path. User-visible work starts at step 4.
   `(DocKey, url)`, so the pane and each window load, size and forget their own.
 - **Compact layout.** Window documents use narrow margins
   (`Params::compact`), since Neovim sized the window for the raw text.
-- **Focus (open question).** `attach` takes `focused = 'raw'`: while the cursor
-  is in the window its cells are drawn instead of the document. Hover attaches
-  with it, so `K K` shows text that can be selected. Without it, the cursor is
-  hidden over the document.
-- **Hover detection (open question).** `vim.lsp.util.open_floating_preview` is
-  wrapped once hover is turned on (`set_hover`, sent by the GUI from the
-  `markdown-hover` option), and a float opened with `syntax == 'markdown'` is
-  attached. Only checked with Neovim 0.9 headless so far; 0.12 and 0.13 still
-  need checking.
-- **Not done:** the wheel over a document in a float that takes no focus
-  (step 7's second half); such a float is scrolled by Neovim only. Pictures
-  in a float that is fading in do not rise with it.
-
+- **`#heading` links** scroll the window through
+  `_G.nvright_markdown.show_line(win, line)`, which moves the window's cursor
+  to the heading's line and puts it at the top.
+- **Not done:** pictures in a float that is fading in do not rise with it.

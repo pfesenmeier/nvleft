@@ -72,21 +72,24 @@ The longer story is [on my blog](https://johnright.github.io/posts/nvright-laten
   screenshot, say) saves it as a PNG next to the file and inserts the link;
   dropping an image file on a markdown buffer inserts a relative link.
 - **Markdown in Neovim windows**: LSP hover is drawn as rendered Markdown,
-  with the same layout as the preview, inside the float's border (turn it off
-  with `--no-markdown-hover`). The float is still Neovim's: entering it shows
-  its text again, to select from. A plugin can have any window drawn this way,
-  with one line that does nothing outside nvright:
+  with the same layout and text size as the preview, inside the float's
+  border (turn it off with `--no-markdown-hover`; takes a restart). The float
+  is still Neovim's: entering it (`K K`) shows its text, to select, search or
+  `gx` a link; `<Tab>` in it switches between rendered and raw. Clicking a
+  link in the rendered float opens it, in the browser for a web link. A
+  plugin can have any window drawn this way, and does nothing outside
+  nvright:
 
   ```lua
-  if _G.nvright_markdown then _G.nvright_markdown.attach(win, { fit = 'shrink' }) end
+  local md = rawget(_G, 'nvright_markdown')
+  if md then md.attach(win, { path = file }) end
   ```
 
-  `fit = 'scroll'` (the default) follows the window's view of its buffer,
-  `'shrink'` makes the text smaller until the whole buffer fits (slides);
-  `size = <points>` sets the text size, `focused = 'raw'` shows the cells
-  while the cursor is in the window. `_G.nvright_markdown.detach(win)` undoes
-  it; closing the window or showing another buffer in it does too. Clicking a
-  link in it opens it. Needs `ext_multigrid` (the default).
+  `path` is the file relative images and links are relative to (default: the
+  buffer's name). The window starts rendered, turns raw the first time the
+  cursor enters it, and `<Tab>` toggles while the cursor is in it. Attaching
+  again makes it rendered again; closing the window or showing another buffer
+  in it lets it go. Needs `ext_multigrid` (the default).
 - Images in Neovim: [snacks.image](https://github.com/folke/snacks.nvim/blob/main/docs/image.md)
   works. nvright speaks the part of the kitty graphics protocol it uses
   (unicode placeholders), so images scroll, split and sit under floats like

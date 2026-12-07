@@ -83,6 +83,7 @@ fn main() -> Result<()> {
         nvim::LuaFeatures {
             ui_img: config.ui_img,
             multicursor: config.multicursor,
+            markdown_hover: config.markdown_hover,
         },
         cols,
         rows,

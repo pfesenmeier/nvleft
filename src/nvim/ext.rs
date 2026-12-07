@@ -25,6 +25,7 @@ local function rpc_request(name, ...) return pcall(vim.rpcrequest, chan, name, .
 pub struct LuaFeatures {
     pub ui_img: bool,
     pub multicursor: bool,
+    pub markdown_hover: bool,
 }
 
 // A notification from an extension, decoded.
@@ -101,6 +102,8 @@ pub const ALL: &[&Extension] = &[
     &crate::markdown::EXTENSION,
     &crate::preview::EXTENSION,
     &crate::mdwin::EXTENSION,
+    // After the Markdown windows, which it uses.
+    &crate::mdwin::HOVER,
     &MULTICURSOR,
     &crate::scrollbar::EXTENSION,
     &crate::distros::EXTENSION,
@@ -259,40 +262,56 @@ mod tests {
 
     #[test]
     fn features_choose_what_is_installed() {
-        let names = |ui_img, multicursor| -> Vec<&str> {
+        let names = |on| -> Vec<&str> {
             installed(LuaFeatures {
-                ui_img,
-                multicursor,
+                ui_img: on,
+                multicursor: on,
+                markdown_hover: on,
             })
             .map(|e| e.name)
             .collect()
         };
-        let all = names(true, true);
-        let none = names(false, false);
-        assert!(all.contains(&"multicursor drawing") && all.contains(&"vim.ui.img backend"));
-        assert!(!none.contains(&"multicursor drawing") && !none.contains(&"vim.ui.img backend"));
-        assert!(none.contains(&"markdown preview"));
+        let (all, none) = (names(true), names(false));
+        let optional = [
+            "multicursor drawing",
+            "vim.ui.img backend",
+            "markdown hover",
+        ];
+        for name in optional {
+            assert!(all.contains(&name) && !none.contains(&name), "{name}");
+        }
+        assert!(none.contains(&"markdown preview") && none.contains(&"markdown windows"));
     }
 
     // Installs every extension in a headless nvim, with the id of a channel
     // that is not there: what nvim has once the UI has left. Neither the
     // install nor the hooks it sets off may raise. Skipped without nvim.
-    #[test]
-    fn installs_in_headless_nvim_without_a_ui() {
+    // Whether a headless nvim 0.`min` or newer is there.
+    fn nvim_is_usable(min: u32) -> bool {
         let Ok(out) = std::process::Command::new("nvim").arg("--version").output() else {
-            return eprintln!("nvim not found, skipped");
+            eprintln!("nvim not found, skipped");
+            return false;
         };
-        // The extensions use vim.uv and the LspProgress event.
         let version = String::from_utf8_lossy(&out.stdout);
         let minor = version
             .strip_prefix("NVIM v0.")
             .and_then(|v| v.split('.').next())
             .and_then(|m| m.parse::<u32>().ok());
-        if minor.is_some_and(|m| m < 10) {
-            return eprintln!(
-                "{} is older than 0.10, skipped",
+        if minor.is_some_and(|m| m < min) {
+            eprintln!(
+                "{} is older than 0.{min}, skipped",
                 version.lines().next().unwrap_or("")
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn installs_in_headless_nvim_without_a_ui() {
+        // The extensions use vim.uv and the LspProgress event.
+        if !nvim_is_usable(10) {
+            return;
         }
         let dir = std::env::temp_dir().join(format!("nvright-ext-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -333,6 +352,75 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A hover the way vim.lsp.buf.hover() opens it, in a headless nvim with
+    // every extension installed: nvright attaches it, and entering it turns
+    // it raw. Here so that a change in Neovim shows up. Skipped without nvim.
+    #[test]
+    fn attaches_lsp_hover_in_headless_nvim() {
+        // Hover floats get the markdown filetype after their window variable
+        // from 0.12 on, as docs/proposal-markdown-windows-consumers.md says.
+        if !nvim_is_usable(12) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nvright-hover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut script = String::new();
+        let features = LuaFeatures {
+            ui_img: true,
+            multicursor: true,
+            markdown_hover: true,
+        };
+        for (i, ext) in installed(features).enumerate() {
+            let file = dir.join(format!("{i}.lua"));
+            std::fs::write(&file, ext.source()).unwrap();
+            script += &format!(
+                "assert(loadfile([[{}]]))(9999, {{ 'Ubuntu' }})\n",
+                file.display()
+            );
+        }
+        script += r#"
+vim.cmd('syntax on')
+local md = _G.nvright_markdown
+local attach, calls = md.attach, {}
+md.attach = function(win, ...)
+  calls[#calls + 1] = win
+  return attach(win, ...)
+end
+local util = vim.lsp.util
+util.open_floating_preview({ 'f(a)' }, 'markdown', { focus_id = 'textDocument/signatureHelp' })
+assert(#calls == 0, 'signature help was attached')
+local _, win = util.open_floating_preview(
+  { '# Title', '', '---', '', 'text' }, 'markdown', { focus_id = 'textDocument/hover' })
+assert(#calls == 1 and calls[1] == win, 'hover was not attached')
+assert(md.wins[win].rendered, 'hover does not start rendered')
+vim.api.nvim_set_current_win(win)
+assert(not md.wins[win].rendered, 'entering the hover did not turn it raw')
+vim.api.nvim_feedkeys(vim.keycode('<Tab>'), 'x', false)
+assert(md.wins[win].rendered, '<Tab> did not toggle')
+md.attach(win)
+assert(md.wins[win].rendered, 'attached again, not rendered')
+vim.api.nvim_win_close(win, true)
+assert(md.wins[win] == nil, 'a closed hover is kept')
+"#;
+        let file = dir.join("test.lua");
+        std::fs::write(&file, script).unwrap();
+        let run = format!(
+            "lua local ok, err = pcall(dofile, [[{}]]) \
+             if not ok then io.stderr:write(tostring(err)) vim.cmd('cquit 1') end",
+            file.display()
+        );
+        let out = std::process::Command::new("nvim")
+            .args(["--headless", "--clean", "-c", &run, "-c", "qa!"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

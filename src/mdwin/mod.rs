@@ -29,47 +29,25 @@ pub const EXTENSION: crate::nvim::Extension = crate::nvim::Extension {
     ..crate::nvim::Extension::NONE
 };
 
-// Turns the drawing of LSP hover as Markdown on or off. The extension may be
-// installed after this runs: it reads the global when it is.
-pub const SET_HOVER: &str = "local on = ... vim.g.nvright_markdown_hover = on \
-    if _G.nvright_markdown then _G.nvright_markdown.set_hover(on) end";
+// LSP hover drawn as Markdown: nvright attaches hover windows itself.
+pub const HOVER: crate::nvim::Extension = crate::nvim::Extension {
+    name: "markdown hover",
+    lua: include_str!("hover.lua"),
+    enabled: |f| f.markdown_hover,
+    ..crate::nvim::Extension::NONE
+};
 
 // Opens a file a link of window `win`'s document points to.
 pub const OPEN_FILE: &str = "_G.nvright_markdown.open_file(...)";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fit {
-    // Follow the window's view of its buffer.
-    Scroll,
-    // Make the text smaller until the whole buffer fits.
-    Shrink,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Options {
-    pub fit: Fit,
-    // The text size in points: None for the preview's.
-    pub size: Option<f32>,
-    // Whether the window shows its cells while it has the cursor, so that
-    // they can be selected and edited.
-    pub raw_when_focused: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            fit: Fit::Scroll,
-            size: None,
-            raw_when_focused: false,
-        }
-    }
-}
+// Scrolls window `win` to a line (1-based): a link to one of its headings.
+pub const SHOW_LINE: &str = "_G.nvright_markdown.show_line(...)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    // Attached, or attached again: rendered.
     Attach {
         win: u64,
-        options: Options,
     },
     Text {
         win: u64,
@@ -79,6 +57,11 @@ pub enum Event {
         highlights: Arc<[Highlight]>,
         // The border's cells on each side: top, right, bottom, left.
         inset: [u16; 4],
+    },
+    // Drawn by nvright (`on`), or as Neovim's cells.
+    Rendered {
+        win: u64,
+        on: bool,
     },
     Detach {
         win: u64,
@@ -98,20 +81,7 @@ pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
     let string = |key: &str| get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let win = get("win").and_then(Value::as_u64)?;
     Some(match kind.as_str()? {
-        "attach" => Event::Attach {
-            win,
-            options: Options {
-                fit: match get("fit").and_then(Value::as_str) {
-                    Some("shrink") => Fit::Shrink,
-                    _ => Fit::Scroll,
-                },
-                size: get("size")
-                    .and_then(Value::as_f64)
-                    .filter(|s| *s > 0.0)
-                    .map(|s| s as f32),
-                raw_when_focused: get("focused").and_then(Value::as_str) == Some("raw"),
-            },
-        },
+        "attach" => Event::Attach { win },
         "text" => {
             let mut inset = [0u16; 4];
             if let Some(values) = get("inset").and_then(Value::as_array) {
@@ -132,6 +102,10 @@ pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
                 inset,
             }
         }
+        "rendered" => Event::Rendered {
+            win,
+            on: get("on").and_then(Value::as_bool)?,
+        },
         "detach" => Event::Detach { win },
         _ => return None,
     })
@@ -139,7 +113,8 @@ pub fn parse_notification(args: Vec<Value>) -> Option<Event> {
 
 struct Window {
     doc: Doc,
-    options: Options,
+    // Drawn by nvright, not as Neovim's cells.
+    rendered: bool,
     inset: [u16; 4],
     // Whether its grid was seen: once it is gone, so is the document.
     placed: bool,
@@ -172,16 +147,23 @@ impl MarkdownWindows {
     // A notification from the nvim-side Lua. Returns whether to redraw.
     pub fn on_nvim(&mut self, event: Event, images: &mut ImageStore) -> bool {
         match event {
-            Event::Attach { win, options } => {
+            Event::Attach { win } => {
                 let window = self.windows.entry(win).or_insert_with(|| Window {
                     doc: Doc::new(DocKey::Window(win)),
-                    options,
+                    rendered: true,
                     inset: [0; 4],
                     placed: false,
                 });
-                window.options = options;
+                window.rendered = true;
                 true
             }
+            Event::Rendered { win, on } => match self.windows.get_mut(&win) {
+                Some(window) if window.rendered != on => {
+                    window.rendered = on;
+                    true
+                }
+                _ => false,
+            },
             Event::Text {
                 win,
                 path,
@@ -240,24 +222,19 @@ impl MarkdownWindows {
             };
             window.placed = true;
             let Some(look) = &self.look else { continue };
-            let Some((width, height)) = inner_size(state, grid, window.inset, cell) else {
+            let Some((width, _)) = inner_size(state, grid, window.inset, cell) else {
                 continue;
-            };
-            let size = match window.options.size {
-                Some(pt) => (pt * crate::renderer::font::PX_PER_PT * look.scale).round(),
-                None => look.size,
             };
             let params = Params {
                 width,
                 scale: look.scale,
-                size,
+                size: look.size,
                 family: look.family.clone(),
                 mono: look.mono.clone(),
                 hinting: look.hinting,
                 theme: look.theme,
                 images: images.preview_sizes(DocKey::Window(win)),
                 compact: true,
-                fit_height: (window.options.fit == Fit::Shrink).then_some(height),
             };
             let engine = &self.engine;
             // The engine asks for the fonts once, when it starts.
@@ -279,25 +256,21 @@ impl MarkdownWindows {
             let (Some(grid), Some(doc)) = (state.grid_for_win(win), &window.doc.laid) else {
                 continue;
             };
-            if window.options.raw_when_focused && state.cursor.grid == grid {
+            // A raw window is drawn as an ordinary grid.
+            if !window.rendered {
                 continue;
             }
-            let scroll = match window.options.fit {
-                Fit::Shrink => 0.0,
-                Fit::Scroll => {
-                    let Some((_, height)) = inner_size(state, grid, window.inset, cell) else {
-                        continue;
-                    };
-                    let max = (doc.height - height).max(0.0);
-                    match state.viewports.get(&grid) {
-                        Some(v) if v.win == win && v.lines > 0 => {
-                            let top = v.top as u32 + 1;
-                            let bot = (v.bot as u32).max(top);
-                            markdown::scroll_for_view(doc, (top, bot, v.lines as u32), max)
-                        }
-                        _ => 0.0,
-                    }
+            let Some((_, height)) = inner_size(state, grid, window.inset, cell) else {
+                continue;
+            };
+            let max = (doc.height - height).max(0.0);
+            let scroll = match state.viewports.get(&grid) {
+                Some(v) if v.win == win && v.lines > 0 => {
+                    let top = v.top as u32 + 1;
+                    let bot = (v.bot as u32).max(top);
+                    markdown::scroll_for_view(doc, (top, bot, v.lines as u32), max)
                 }
+                _ => 0.0,
             };
             out.push(Paint {
                 key: DocKey::Window(win),
@@ -338,6 +311,13 @@ impl MarkdownWindows {
                 })
             })
             .collect()
+    }
+
+    // The line (1-based) of the heading `anchor` names in window `win`'s
+    // document.
+    pub fn anchor_line(&self, win: u64, anchor: &str) -> Option<u32> {
+        let doc = self.windows.get(&win)?.doc.laid.as_ref()?;
+        Some(doc.line_at(doc.target(anchor)?) + 1)
     }
 
     // Drops every document, for a new server.
@@ -447,14 +427,8 @@ mod tests {
         }
     }
 
-    fn attach(fit: Fit) -> Event {
-        Event::Attach {
-            win: WIN,
-            options: Options {
-                fit,
-                ..Options::default()
-            },
-        }
+    fn attach() -> Event {
+        Event::Attach { win: WIN }
     }
 
     fn laid(windows: &mut MarkdownWindows, doc: Document, images: &mut ImageStore) {
@@ -478,25 +452,23 @@ mod tests {
         let map = |pairs: Vec<(&str, Value)>| {
             Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
         };
-        let attach = parse_notification(vec![
-            "attach".into(),
-            map(vec![
-                ("win", 1000.into()),
-                ("fit", "shrink".into()),
-                ("size", 14.into()),
-                ("focused", "raw".into()),
-            ]),
+        let attach = parse_notification(vec!["attach".into(), map(vec![("win", 1000.into())])]);
+        assert_eq!(attach, Some(Event::Attach { win: 1000 }));
+        let raw = parse_notification(vec![
+            "rendered".into(),
+            map(vec![("win", 1000.into()), ("on", false.into())]),
         ]);
         assert_eq!(
-            attach,
-            Some(Event::Attach {
+            raw,
+            Some(Event::Rendered {
                 win: 1000,
-                options: Options {
-                    fit: Fit::Shrink,
-                    size: Some(14.0),
-                    raw_when_focused: true,
-                },
+                on: false
             })
+        );
+        // Rendered or raw, never a guess.
+        assert_eq!(
+            parse_notification(vec!["rendered".into(), map(vec![("win", 1000.into())])]),
+            None
         );
         let text = parse_notification(vec![
             "text".into(),
@@ -534,7 +506,7 @@ mod tests {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
         let state = editor(0, 10);
         w.set_look(look());
-        w.on_nvim(attach(Fit::Scroll), &mut images);
+        w.on_nvim(attach(), &mut images);
         // No text yet.
         w.layout(&state, cell(), &mut images, fonts);
         assert_eq!(w.windows[&WIN].doc.generation, 0);
@@ -545,19 +517,21 @@ mod tests {
         let (_, params) = w.windows[&WIN].doc_params();
         assert_eq!(params.width, 38.0 * 10.0);
         assert!(params.compact);
-        assert_eq!(params.fit_height, None);
-        // A new size, or shrinking: a new layout, fitted to the inner height.
-        w.on_nvim(attach(Fit::Shrink), &mut images);
+        // At the preview's size, which zoom scales.
+        assert_eq!(params.size, 16.0);
+        w.set_look(Look {
+            size: 20.0,
+            ..look()
+        });
         w.layout(&state, cell(), &mut images, fonts);
         assert_eq!(w.windows[&WIN].doc.generation, 2);
-        let (_, params) = w.windows[&WIN].doc_params();
-        assert_eq!(params.fit_height, Some(8.0 * 20.0));
+        assert_eq!(w.windows[&WIN].doc_params().1.size, 20.0);
     }
 
     #[test]
-    fn scroll_follows_the_view_and_shrink_does_not_scroll() {
+    fn scroll_follows_the_view() {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
-        w.on_nvim(attach(Fit::Scroll), &mut images);
+        w.on_nvim(attach(), &mut images);
         w.on_nvim(text([0; 4]), &mut images);
         w.set_look(look());
         w.layout(&editor(0, 10), cell(), &mut images, fonts);
@@ -583,45 +557,66 @@ mod tests {
         assert!(scroll > 300.0 && scroll < 800.0, "{scroll}");
         // At the end, the end of the document: 1000 - 200 pixels.
         assert_eq!(w.paints(&editor(90, 100), cell())[0].scroll, 800.0);
-
-        w.on_nvim(attach(Fit::Shrink), &mut images);
-        assert_eq!(w.paints(&editor(90, 100), cell())[0].scroll, 0.0);
     }
 
     #[test]
-    fn raw_when_focused_leaves_the_cells_while_the_cursor_is_in() {
+    fn a_raw_window_is_drawn_as_cells_until_attached_again() {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
-        w.on_nvim(
-            Event::Attach {
-                win: WIN,
-                options: Options {
-                    raw_when_focused: true,
-                    ..Options::default()
-                },
-            },
-            &mut images,
-        );
+        w.on_nvim(attach(), &mut images);
         w.on_nvim(text([0; 4]), &mut images);
         w.set_look(look());
-        let mut state = editor(0, 10);
+        let state = editor(0, 10);
         w.layout(&state, cell(), &mut images, fonts);
         laid(&mut w, Document::default(), &mut images);
         assert_eq!(w.paints(&state, cell()).len(), 1);
-        state.apply(&[
-            RedrawEvent::GridCursorGoto {
-                grid: GRID,
-                row: 0,
-                col: 0,
-            },
-            RedrawEvent::Flush,
-        ]);
+        let raw = Event::Rendered {
+            win: WIN,
+            on: false,
+        };
+        assert!(w.on_nvim(raw.clone(), &mut images));
+        assert!(!w.on_nvim(raw, &mut images), "no change, no redraw");
         assert!(w.paints(&state, cell()).is_empty());
+        assert!(w.hits(&state, cell()).is_empty());
+        // Toggled back, or attached again: rendered, with the same document.
+        w.on_nvim(Event::Rendered { win: WIN, on: true }, &mut images);
+        assert_eq!(w.paints(&state, cell()).len(), 1);
+        w.on_nvim(
+            Event::Rendered {
+                win: WIN,
+                on: false,
+            },
+            &mut images,
+        );
+        w.on_nvim(attach(), &mut images);
+        assert_eq!(w.paints(&state, cell()).len(), 1);
+        // Not attached: ignored.
+        assert!(!w.on_nvim(Event::Rendered { win: 7, on: true }, &mut images));
+    }
+
+    #[test]
+    fn finds_the_line_of_a_heading() {
+        let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
+        w.on_nvim(attach(), &mut images);
+        w.on_nvim(text([0; 4]), &mut images);
+        w.set_look(look());
+        w.layout(&editor(0, 10), cell(), &mut images, fonts);
+        assert_eq!(w.anchor_line(WIN, "usage"), None, "not laid out yet");
+        let doc = Document {
+            height: 1000.0,
+            anchors: vec![(0, 0.0), (40, 400.0), (100, 1000.0)],
+            targets: vec![("usage".into(), 400.0)],
+            ..Document::default()
+        };
+        laid(&mut w, doc, &mut images);
+        assert_eq!(w.anchor_line(WIN, "Usage"), Some(41));
+        assert_eq!(w.anchor_line(WIN, "nowhere"), None);
+        assert_eq!(w.anchor_line(7, "usage"), None);
     }
 
     #[test]
     fn documents_go_with_their_window() {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
-        w.on_nvim(attach(Fit::Scroll), &mut images);
+        w.on_nvim(attach(), &mut images);
         w.on_nvim(text([0; 4]), &mut images);
         // Not placed yet: kept, the redraw may come after the attach.
         w.layout(&EditorState::default(), cell(), &mut images, fonts);
@@ -634,7 +629,7 @@ mod tests {
         assert!(w.is_empty());
 
         // Detach drops it at once; text for a window not attached is ignored.
-        w.on_nvim(attach(Fit::Scroll), &mut images);
+        w.on_nvim(attach(), &mut images);
         assert!(w.on_nvim(Event::Detach { win: WIN }, &mut images));
         assert!(!w.on_nvim(text([0; 4]), &mut images));
         assert!(w.is_empty());
@@ -643,7 +638,7 @@ mod tests {
     #[test]
     fn an_old_layout_is_dropped() {
         let (mut w, mut images) = (MarkdownWindows::new(engine()), store());
-        w.on_nvim(attach(Fit::Scroll), &mut images);
+        w.on_nvim(attach(), &mut images);
         w.on_nvim(text([0; 4]), &mut images);
         w.set_look(look());
         w.layout(&editor(0, 10), cell(), &mut images, fonts);

@@ -59,9 +59,6 @@ pub struct Params {
     pub images: HashMap<String, ImageSize>,
     // Narrow margins, for a document inside a Neovim window.
     pub compact: bool,
-    // Lay out at the largest text size, `size` at most, at which the document
-    // is no higher than this.
-    pub fit_height: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1121,7 +1118,6 @@ mod tests {
             theme: Theme::default(),
             images,
             compact: false,
-            fit_height: None,
         }
     }
 

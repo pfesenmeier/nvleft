@@ -1,23 +1,26 @@
 -- Windows drawn by nvright as rendered Markdown. A plugin attaches a window,
--- guarded so that it does nothing outside nvright:
+-- looking the table up when it opens the window, so that it does nothing
+-- outside nvright:
 --
---   if _G.nvright_markdown then _G.nvright_markdown.attach(win, { fit = 'shrink' }) end
+--   local md = rawget(_G, 'nvright_markdown')
+--   if md then md.attach(win, { path = file }) end
 --
--- Options:
---   fit = 'scroll'   follow the window's view of its buffer (default)
---         'shrink'   make the text smaller until the whole buffer fits
---   size = n         text size in points (default: the preview's)
---   focused = 'raw'  show the window's cells while it has the cursor
+-- An attached window is rendered (drawn by nvright) or raw (Neovim's cells):
+--   1. It starts rendered.
+--   2. The first time the cursor enters it after it's attached, it turns raw.
+--   3. While the cursor is in it, <Tab> toggles rendered and raw.
 --
 -- The window stays a Neovim window: its size, border, focus and keys are
--- Neovim's. It is detached when it closes or shows another buffer.
+-- Neovim's. It is let go when it closes or shows another buffer.
 local api = vim.api
 local uv = vim.uv or vim.loop
 
-local M = { wins = {}, bufs = {}, hover = false }
+local M = { wins = {}, bufs = {} }
 _G.nvright_markdown = M
 
 local DEBOUNCE = 30
+local TAB_DESC = 'nvright: rendered or raw Markdown'
+local detach
 
 local function notify(kind, data)
   rpc_notify('nvright_mdwin', kind, data)
@@ -49,6 +52,15 @@ local function inset(win)
   return { side(2), side(4), side(6), side(8) }
 end
 
+-- Neovim's LSP floats draw a thematic break as a row of '─', and such a row
+-- is almost never meant as Markdown.
+local function unrule(line)
+  if line ~= '' and (line:gsub('─', '')) == '' then
+    return '---'
+  end
+  return line
+end
+
 local function send_text(win)
   local w = M.wins[win]
   if not w then
@@ -56,13 +68,16 @@ local function send_text(win)
   end
   w.dirty = false
   if not (api.nvim_win_is_valid(win) and api.nvim_buf_is_valid(w.buf)) then
-    return M.detach(win)
+    return detach(win)
   end
   local lines = api.nvim_buf_get_lines(w.buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    lines[i] = unrule(line)
+  end
   local ok, hl = pcall(_G.nvright_md_core.code_highlights, lines)
   notify('text', {
     win = win,
-    path = api.nvim_buf_get_name(w.buf),
+    path = w.path,
     distro = vim.env.WSL_DISTRO_NAME or '',
     lines = lines,
     hl = ok and hl or {},
@@ -123,9 +138,66 @@ local function track(buf)
   })
 end
 
+-- Switches window `win` between rendered (drawn by nvright) and raw
+-- (Neovim's cells).
+local function set_rendered(win, on)
+  local w = M.wins[win]
+  if not w or w.rendered == on then
+    return
+  end
+  w.rendered = on
+  notify('rendered', { win = win, on = on })
+end
+
+-- <Tab> in an attached window toggles rendered and raw; anywhere else the
+-- buffer is shown, it is <Tab>.
+local function map_tab(buf)
+  vim.keymap.set('n', '<Tab>', function()
+    local win = api.nvim_get_current_win()
+    local w = M.wins[win]
+    if not w then
+      return '<Tab>'
+    end
+    set_rendered(win, not w.rendered)
+    return ''
+  end, { buffer = buf, expr = true, desc = TAB_DESC })
+end
+
+local function unmap_tab(buf)
+  if #showing(buf) > 0 or not api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local map = vim.fn.maparg('<Tab>', 'n', false, true)
+  if map.buffer == 1 and map.desc == TAB_DESC then
+    pcall(vim.keymap.del, 'n', '<Tab>', { buffer = buf })
+  end
+end
+
+-- Draws window `win` as Neovim cells again, once it closed or shows another
+-- buffer.
+detach = function(win)
+  local w = M.wins[win]
+  if not w then
+    return
+  end
+  if w.timer then
+    w.timer:stop()
+    w.timer:close()
+  end
+  M.wins[win] = nil
+  notify('detach', { win = win })
+  if api.nvim_buf_is_valid(w.buf) then
+    api.nvim_buf_call(w.buf, function()
+      unmap_tab(w.buf)
+    end)
+  end
+end
+
 -- Draws window `win` (0 or nil: the current one) as rendered Markdown, until
--- it closes, shows another buffer or `detach` is called. Returns whether it
--- was attached.
+-- it closes or shows another buffer. `opts.path`: the file relative images
+-- and links are relative to; default: the buffer's name. Calling it again on
+-- an attached window makes it rendered again, as if just attached. Returns
+-- whether it was attached.
 function M.attach(win, opts)
   opts = opts or {}
   if win == nil or win == 0 then
@@ -140,45 +212,24 @@ function M.attach(win, opts)
     old.timer:close()
   end
   local buf = api.nvim_win_get_buf(win)
-  M.wins[win] = { buf = buf }
-  notify('attach', {
-    win = win,
-    fit = opts.fit == 'shrink' and 'shrink' or 'scroll',
-    size = tonumber(opts.size),
-    focused = opts.focused == 'raw' and 'raw' or 'rendered',
-  })
+  local path = type(opts.path) == 'string' and opts.path or api.nvim_buf_get_name(buf)
+  if path ~= '' then
+    path = vim.fn.fnamemodify(path, ':p')
+  end
+  M.wins[win] = { buf = buf, path = path, rendered = true, entered = false }
+  notify('attach', { win = win })
+  map_tab(buf)
   track(buf)
   send_text(win)
   return true
 end
 
--- Draws window `win` as Neovim cells again.
-function M.detach(win)
-  local w = M.wins[win]
-  if not w then
-    return
-  end
-  if w.timer then
-    w.timer:stop()
-    w.timer:close()
-  end
-  M.wins[win] = nil
-  notify('detach', { win = win })
-end
-
-function M.is_attached(win)
-  if win == nil or win == 0 then
-    win = api.nvim_get_current_win()
-  end
-  return M.wins[win] ~= nil
-end
-
--- Opens `target`, a file a link of window `win`'s document points to,
--- relative to its buffer's file, in the window the user was last in that is
+-- For the GUI. Opens `target`, a file a link of window `win`'s document
+-- points to, relative to its `path`, in the window the user was last in that is
 -- not a float.
 function M.open_file(win, target)
   local w = M.wins[win]
-  local name = w and api.nvim_buf_is_valid(w.buf) and api.nvim_buf_get_name(w.buf) or ''
+  local name = w and w.path or ''
   local path = target
   if not vim.startswith(path, '/') then
     local dir = name ~= '' and vim.fs.dirname(name) or vim.fn.getcwd()
@@ -211,38 +262,17 @@ function M.open_file(win, target)
   vim.cmd.edit(vim.fn.fnameescape(path))
 end
 
--- LSP hover: the floats that vim.lsp.util.open_floating_preview opens for
--- Markdown, while `hover` is on. The rendered text is shown until the float
--- is entered, then its cells, to select from.
-local function wrap_hover()
-  if M.wrapped then
+-- For the GUI. Scrolls window `win` so that its line `line` (1-based) is at
+-- the top: a link to a heading of its document.
+function M.show_line(win, line)
+  if not (M.wins[win] and api.nvim_win_is_valid(win)) then
     return
   end
-  local ok, util = pcall(require, 'vim.lsp.util')
-  if not (ok and type(util) == 'table' and util.open_floating_preview) then
-    return
-  end
-  M.wrapped = true
-  local open = util.open_floating_preview
-  util.open_floating_preview = function(contents, syntax, opts, ...)
-    local buf, win = open(contents, syntax, opts, ...)
-    if M.hover and syntax == 'markdown' and type(win) == 'number' and api.nvim_win_is_valid(win) then
-      pcall(M.attach, win, { focused = 'raw' })
-    end
-    return buf, win
-  end
-end
-
-function M.set_hover(on)
-  M.hover = on and true or false
-  if M.hover then
-    wrap_hover()
-  end
-end
-
--- The GUI may have asked for hover before this was installed.
-if vim.g.nvright_markdown_hover then
-  M.set_hover(true)
+  line = math.max(1, math.min(line, api.nvim_buf_line_count(api.nvim_win_get_buf(win))))
+  api.nvim_win_call(win, function()
+    api.nvim_win_set_cursor(win, { line, 0 })
+    vim.fn.winrestview({ topline = line })
+  end)
 end
 
 local group = api.nvim_create_augroup('nvright_mdwin', { clear = true })
@@ -251,7 +281,19 @@ api.nvim_create_autocmd('WinClosed', {
   callback = function(ev)
     local win = tonumber(ev.match)
     if win and M.wins[win] then
-      M.detach(win)
+      detach(win)
+    end
+  end,
+})
+-- Rule 2: the first time the cursor enters an attached window, it turns raw.
+api.nvim_create_autocmd('WinEnter', {
+  group = group,
+  callback = function()
+    local win = api.nvim_get_current_win()
+    local w = M.wins[win]
+    if w and not w.entered then
+      w.entered = true
+      set_rendered(win, false)
     end
   end,
 })
@@ -260,7 +302,7 @@ api.nvim_create_autocmd('BufWinEnter', {
   callback = function()
     for win, w in pairs(M.wins) do
       if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= w.buf then
-        M.detach(win)
+        detach(win)
       end
     end
   end,
