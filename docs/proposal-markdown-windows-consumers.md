@@ -24,9 +24,7 @@ if md then md.attach(win, { path = file }) end
 - The window is **rendered** (drawn by the GUI) or **raw** (Neovim's cells,
   as today):
   1. It starts rendered.
-  2. If it wasn't the current window when attached (a hover), the first time
-     you enter it, it turns raw. One attached while current (a slide) stays
-     rendered.
+  2. The first time you enter it after it's attached, it turns raw.
   3. While you're in it, `<Tab>` toggles rendered and raw (buffer-local,
      Normal mode).
 - Raw is plain Neovim: select, search, yank and `gx` work as today.
@@ -135,9 +133,12 @@ Nothing else changes:
   layout spaces headings itself.
 - The backdrop and the frame with its title are ordinary floats, drawn by
   Neovim as today.
-- The slide window is current when attached, so it starts and stays
-  rendered (rule 2 doesn't apply). `<Tab>` shows the slide's Markdown and
+- The cursor is already in the slide window when it is attached, so it is
+  never entered and stays rendered. `<Tab>` shows the slide's Markdown and
   back. slidedeck doesn't use `<Tab>` itself.
+- Going to another float while presenting (a picker, say) and back counts as
+  entering, so the slide turns raw. `<Tab>` brings it back. Accepted, to keep
+  rule 2 one sentence.
 - For a room: fullscreen, then Ctrl + in nvright to make the text bigger.
 
 Tests in `tests/test_slidedeck.lua`:

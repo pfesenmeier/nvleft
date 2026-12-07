@@ -56,9 +56,9 @@ An attached window is either **rendered** (drawn by the GUI) or **raw**
 (Neovim's cells, as today). Three rules, kept in `mdwin.lua`:
 
 1. It starts rendered.
-2. If it was not the current window when attached (a hover), the first time
-   the cursor enters it, it turns raw. A window attached while current (a
-   slide) stays rendered.
+2. The first time the cursor enters it after it's attached (`WinEnter`), it
+   turns raw. A hover is entered with `K K`. A slide window has the cursor
+   before it is attached, so it is never entered and stays rendered.
 3. While the cursor is in it, `<Tab>` toggles rendered and raw. The mapping is
    buffer-local, Normal mode, set on `attach`.
 
