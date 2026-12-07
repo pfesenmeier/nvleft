@@ -1,7 +1,9 @@
 # Proposal: using Markdown windows from LSP hover and plugins
 
-Status: LSP hover implemented (step 1); slidedeck.nvim (step 2) is in its
-own repository. Follows [Markdown drawn in Neovim windows](proposal-markdown-windows.md),
+Status: implemented. LSP hover (step 1) is here; slidedeck.nvim (step 2) is
+in its own repository, with an `H.attach_gui()` helper called at the end of
+`Slidedeck.open()`. Its README also shows how to keep render-markdown.nvim
+off the slide buffer in nvright, with render-markdown's `ignore` option. Follows [Markdown drawn in Neovim windows](proposal-markdown-windows.md),
 which covers the GUI side. This one covers the two callers: LSP hover, which
 nvright attaches itself, and slidedeck.nvim.
 
