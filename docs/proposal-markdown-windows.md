@@ -52,6 +52,21 @@ A new extension, `src/mdwin/mdwin.lua`, installs:
 _G.nvright_markdown.attach(win, { path = nil })
 ```
 
+An attached window is either **rendered** (drawn by the GUI) or **raw**
+(Neovim's cells, as today). Three rules, kept in `mdwin.lua`:
+
+1. It starts rendered.
+2. If it was not the current window when attached (a hover), the first time
+   the cursor enters it, it turns raw. A window attached while current (a
+   slide) stays rendered.
+3. While the cursor is in it, `<Tab>` toggles rendered and raw. The mapping is
+   buffer-local, Normal mode, set on `attach`.
+
+Leaving the window changes nothing. Raw is plain Neovim, so selecting,
+searching, yanking and `gx` on a link work as they do today; Neovim 0.12's
+`gx` follows a Markdown link from its visible text (`vim.ui._get_urls` reads
+the `url` that the `markdown_inline` highlight query sets on link labels).
+
 A plugin uses it like this, and does nothing outside nvright:
 
 ```lua
@@ -67,6 +82,7 @@ For an attached window, the Lua side:
 - attaches to the buffer and sends the text again on change, debounced like
   the preview;
 - sends `view { win, topline, botline, lines }` on `WinScrolled`;
+- sends `rendered { win, on }` when rule 2 or 3 switches it;
 - sends `detach { win }` on `WinClosed`, or when the window shows another buffer
   (`BufWinEnter`).
 
@@ -149,7 +165,8 @@ This is the main change, in `renderer/plan.rs` and `renderer/mod.rs`.
   (`src/renderer/mod.rs:388`).
 - `Renderer::prepare_preview` becomes `prepare_docs`: one cache entry per
   document, keyed as it is now by document address, scroll and rect.
-- The cursor is not drawn on a grid that has a document.
+- A raw window is drawn as an ordinary grid. In a rendered one, the cursor is
+  not drawn.
 
 A higher float, such as the command line or a notification, still covers the
 document. A backdrop below it (slidedeck's at zindex 45) still dims what is
@@ -157,8 +174,9 @@ underneath.
 
 #### 5. Input
 
-Links are required: hover documentation links to reference pages (Microsoft
-Learn, docs.rs, MDN), and those must open. In `pointer.rs`:
+Hover documentation links to reference pages (Microsoft Learn, docs.rs,
+MDN), and those must open. From the keyboard: enter the hover (raw, by rule
+2) and use `gx`. With the mouse, in a rendered window, in `pointer.rs`:
 
 - A plain left click on a link in a window document follows it, as a click in
   the side preview does (`Pane::click`, `src/preview/pane.rs:245`). The
@@ -203,10 +221,6 @@ new path. User-visible work starts at step 4.
   cell font. Proportional text at the same size is usually narrower, so it
   fits, but tables and code blocks can be wider; they scroll with the
   window.
-- **Selecting text.** An attached window is always drawn rendered, focused
-  or not, and its cursor is not drawn, so Visual mode shows nothing. This is
-  accepted for now: one behaviour, no modes. Copying from a hover means
-  turning `markdown_hover` off.
 - **Several large documents at once.** The layout is fast for a hover or a
   slide. A plugin that attaches many big windows would queue work on the one
   worker. Revisit if it happens.

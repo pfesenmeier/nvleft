@@ -4,7 +4,7 @@ Status: proposed. Follows [Markdown drawn in Neovim windows](proposal-markdown-w
 which covers the GUI side. This one covers the two callers: LSP hover, which
 nvright attaches itself, and slidedeck.nvim.
 
-There is one happy path and no modes. It doesn't cover everything (see
+There is one call and three rules. It doesn't cover everything (see
 [Left out](#left-out)).
 
 Neovim references are to `runtime/lua/vim/lsp/util.lua` and `buf.lua` on
@@ -17,14 +17,22 @@ local md = rawget(_G, 'nvright_markdown')
 if md then md.attach(win, { path = file }) end
 ```
 
-- `attach(win, opts)` draws `win` as rendered Markdown from then on, whether
-  or not it has focus, until the window closes or shows another buffer. There
-  is no `detach`.
+- `attach(win, opts)` hands `win` to the GUI until the window closes or
+  shows another buffer. There is no `detach`.
 - `opts.path`, the only option: the file that relative images and links are
   relative to. Default: the buffer's name.
-- The text is the preview's size, scrolled with the window's view. Ctrl +/-
-  zoom scales it. The cursor is not drawn in the window.
-- Clicking a link opens it. Other clicks and the wheel go to Neovim.
+- The window is **rendered** (drawn by the GUI) or **raw** (Neovim's cells,
+  as today):
+  1. It starts rendered.
+  2. If it wasn't the current window when attached (a hover), the first time
+     you enter it, it turns raw. One attached while current (a slide) stays
+     rendered.
+  3. While you're in it, `<Tab>` toggles rendered and raw (buffer-local,
+     Normal mode).
+- Raw is plain Neovim: select, search, yank and `gx` work as today.
+- Rendered text is the preview's size, scrolled with the window's view.
+  Ctrl +/- zoom scales it. The cursor is not drawn. Clicking a link opens it;
+  other clicks and the wheel go to Neovim.
 - The GUI reads the buffer and follows its changes, so callers keep filling
   the buffer as they do now. Without nvright, `md` is `nil` and nothing
   changes.
@@ -88,24 +96,17 @@ proposal), so hover needs nothing of its own for it.
 ### Links
 
 Opening the links in hover documentation (Microsoft Learn, docs.rs, MDN) is
-required. Hover ships only with both of these:
+required, and both ways come from the rules:
 
+- **Keyboard.** `K K` enters the hover, which turns raw (rule 2). Move to the
+  link and press `gx`. In Neovim 0.12, `gx` follows a Markdown link from its
+  visible text: `vim.ui._get_urls` reads the `url` that the `markdown_inline`
+  highlight query sets on link labels. In WSL, `vim.ui.open` uses `wslview` or
+  `explorer.exe` when `xdg-open` isn't installed.
 - **Mouse.** Clicking a link in the rendered hover opens it, with no
-  modifier. Web links open in the default browser on the GUI's side (the
-  Windows browser from WSL), through the same code as Ctrl+click on a URL in
-  the grid. The click doesn't reach Neovim, so the hover stays open. See
-  "Input" in the first proposal.
-- **Keyboard.** `hover.lua` maps `gx` in the hover's buffer (buffer-local,
-  Normal mode). Enter the hover with `K K`, then `gx` opens its link, or, when
-  there are several, lists them with `vim.ui.select` by their text. The links
-  are read from the buffer's lines (`[text](url)`, `<url>` and bare
-  `https://` URLs), so `gx` doesn't need the cursor, which isn't drawn. The URL
-  goes to the GUI with `rpc_notify('nvright_mdwin', 'open', { url })` and opens
-  the same way as a click, not with `vim.ui.open` inside WSL.
-
-Today, in a raw hover, Markdown conceals a link's URL, so neither Ctrl+click
-nor Neovim's `gx` on the visible text reliably reaches it. Both ways above
-work on every link.
+  modifier, in the browser on the GUI's side, through the same code as
+  Ctrl+click on a URL in the grid. The click doesn't reach Neovim, so the
+  hover stays open. See "Input" in the first proposal.
 
 ### Size
 
@@ -134,6 +135,9 @@ Nothing else changes:
   layout spaces headings itself.
 - The backdrop and the frame with its title are ordinary floats, drawn by
   Neovim as today.
+- The slide window is current when attached, so it starts and stays
+  rendered (rule 2 doesn't apply). `<Tab>` shows the slide's Markdown and
+  back. slidedeck doesn't use `<Tab>` itself.
 - For a room: fullscreen, then Ctrl + in nvright to make the text bigger.
 
 Tests in `tests/test_slidedeck.lua`:
@@ -148,20 +152,19 @@ drawn by the GUI as rendered Markdown."
 
 ## Left out
 
-- **Selecting text** in a rendered window. Visual mode works on the buffer
-  but isn't shown. To copy from a hover, turn `markdown_hover` off. (Opening
-  links is not left out: see [Links](#links).)
+- **Selecting on the rendered text.** Selecting needs raw (`<Tab>`, or
+  entering a hover).
 - **Fitting a slide to the window.** A slide that is too long scrolls with the
   window like any other.
-- **Options** for text size, focus behaviour or rewriting the text.
+- **Options** for text size, the toggle key or rewriting the text.
 - **Other plugins** (completion docs, noice.nvim, ...). They can call
   `attach` the same way.
 
 ## Plan
 
-1. `hover.lua` with its `gx`, `HOVER`, `LuaFeatures::markdown_hover` and the
-   config key. Needs steps 1–5 of the first proposal, links included. A test in `ext.rs`, like
-   `installs_in_headless_nvim_without_a_ui`, runs a fake hover in a headless
-   Neovim and checks that `attach` is called, so a change in Neovim shows up
-   in CI.
+1. `hover.lua`, `HOVER`, `LuaFeatures::markdown_hover` and the config key.
+   Needs steps 1–5 of the first proposal, links included. A test in `ext.rs`,
+   like `installs_in_headless_nvim_without_a_ui`, runs a fake hover in a
+   headless Neovim and checks that `attach` is called and that entering the
+   hover turns it raw, so a change in Neovim shows up in CI.
 2. slidedeck.nvim: the two lines, the tests and the README sentence.
