@@ -46,40 +46,56 @@ everything else, and the GUI cannot tell which grid is which Neovim window
 A new extension, `src/mdwin/mdwin.lua`, installs:
 
 ```lua
--- Draw window `win` as rendered Markdown until it closes or detach is called.
-_G.nvright_markdown.attach(win, {
-  fit = 'scroll',  -- 'scroll': follow the window's view; 'shrink': scale the
-                   -- text down until the whole buffer fits
-  size = nil,      -- text size in points; nil: preview_font_size, else the editor's
-})
-_G.nvright_markdown.detach(win)
+-- Draw window `win` as rendered Markdown, until it closes or shows another
+-- buffer. `path`: the file relative images and links are relative to;
+-- default: the buffer's name. Calling it again on an attached window makes it
+-- rendered again, as if just attached.
+_G.nvright_markdown.attach(win, { path = nil })
 ```
+
+An attached window is either **rendered** (drawn by the GUI) or **raw**
+(Neovim's cells, as today). Three rules, kept in `mdwin.lua`:
+
+1. It starts rendered.
+2. The first time the cursor enters it after it's attached (`WinEnter`), it
+   turns raw. A hover is entered with `K K`. A slide window has the cursor
+   before it is attached, so it is never entered and stays rendered.
+3. While the cursor is in it, `<Tab>` toggles rendered and raw. The mapping is
+   buffer-local, Normal mode, set on `attach`.
+
+Leaving the window changes nothing. Raw is plain Neovim, so selecting,
+searching, yanking and `gx` on a link work as they do today; Neovim 0.12's
+`gx` follows a Markdown link from its visible text (`vim.ui._get_urls` reads
+the `url` that the `markdown_inline` highlight query sets on link labels).
 
 A plugin uses it like this, and does nothing outside nvright:
 
 ```lua
-if _G.nvright_markdown then _G.nvright_markdown.attach(win, { fit = 'shrink' }) end
+local md = rawget(_G, 'nvright_markdown')
+if md then md.attach(win, { path = file }) end
 ```
 
 For an attached window, the Lua side:
 
-- sends `nvright_mdwin 'attach' { win, path, lines, hl, fit, size, inset }`,
+- sends `nvright_mdwin 'attach' { win, path, lines, hl, inset }`,
   where `hl` reuses the preview's fenced-code highlighting and `inset` is the
   border width on each side, from `nvim_win_get_config(win).border`;
 - attaches to the buffer and sends the text again on change, debounced like
   the preview;
-- sends `view { win, topline, botline, lines }` on `WinScrolled`, for `fit =
-  'scroll'`;
+- sends `view { win, topline, botline, lines }` on `WinScrolled`;
+- sends `rendered { win, on }` when rule 2 or 3 switches it;
 - sends `detach { win }` on `WinClosed`, or when the window shows another buffer
   (`BufWinEnter`).
 
 The code highlighting and theme functions in `preview/preview.lua` move to a
 shared chunk loaded by both extensions, so the theme is sent once.
 
+Rows made only of `─` are sent as `---`. Neovim's LSP floats draw thematic
+breaks that way, and such a row is almost never meant as Markdown.
+
 **Hover.** With `markdown_hover = true` (config file) or `--markdown-hover`,
-`mdwin.lua` attaches to the floats made by `vim.lsp.util.open_floating_preview`
-when their filetype is `markdown`, by wrapping that function. How to detect
-these floats needs checking against Neovim 0.12 and 0.13 when this is built.
+nvright attaches hover windows itself. See
+[the consumers proposal](proposal-markdown-windows-consumers.md).
 
 ### The GUI side
 
@@ -119,11 +135,11 @@ highlights, options, view and laid-out `Document`. It:
 - decodes `nvright_mdwin` notifications into `NvimEvent::MarkdownWindow`
   (registered in `ext::ALL`, `src/nvim/ext.rs:95`);
 - asks the core for a layout when the text, theme, look or window size changes.
-  The width is the window's inner width in pixels. With `fit = 'shrink'` the
-  worker lays out at a few sizes (a short binary search), down to a floor, and
-  keeps the largest that fits the inner height;
-- works out the scroll: for `scroll`, from the view, with the preview's
-  `scroll_for_view`; for `shrink`, 0;
+  The width is the window's inner width in pixels, and the text size is the
+  preview's (`preview_font_size`, else the editor's), so Ctrl +/- zoom scales
+  it like everything else;
+- works out the scroll from the window's view, with the preview's
+  `scroll_for_view`;
 - drops a document when its grid is destroyed, as well as on `detach`.
 
 `App::on_nvim` (`src/app.rs:560`) routes the events, and `reconcile()` hands
@@ -150,7 +166,8 @@ This is the main change, in `renderer/plan.rs` and `renderer/mod.rs`.
   (`src/renderer/mod.rs:388`).
 - `Renderer::prepare_preview` becomes `prepare_docs`: one cache entry per
   document, keyed as it is now by document address, scroll and rect.
-- The cursor is not drawn on a grid that has a document.
+- A raw window is drawn as an ordinary grid. In a rendered one, the cursor is
+  not drawn.
 
 A higher float, such as the command line or a notification, still covers the
 document. A backdrop below it (slidedeck's at zindex 45) still dims what is
@@ -158,10 +175,26 @@ underneath.
 
 #### 5. Input
 
-At first, none: wheel events and clicks go to Neovim as they do now. Next
-step: in `pointer.rs`, a click on a link in a window document opens it like a
-link in the preview, and the wheel over a `scroll` document that is not
-focusable scrolls it in the GUI, using the pane's `manual_scroll`.
+Hover documentation links to reference pages (Microsoft Learn, docs.rs,
+MDN), and those must open. From the keyboard: enter the hover (raw, by rule
+2) and use `gx`. With the mouse, in a rendered window, in `pointer.rs`:
+
+- A plain left click on a link in a window document follows it, as a click in
+  the side preview does (`Pane::click`, `src/preview/pane.rs:245`). The
+  pointer becomes a hand over links (`update_link_cursor`). The click is not
+  sent to Neovim, so the hover stays open and focus stays where it was.
+- The target goes through `preview::link_target`: a web URL opens through
+  `App::follow` and `Desktop::open_url`, like Ctrl+click on a URL in the grid,
+  so it opens in the Windows browser from WSL and respects `--hidden`. A
+  `#heading` scrolls the window to it, by asking Neovim to set the window's
+  view. A relative file opens in Neovim, relative to `path`.
+- Any other click, and the wheel, go to Neovim as now. Neovim scrolls the
+  float, and the document follows the view.
+
+The links' rects are already in `Document::links`, and `Document::link_at`
+finds one under a point. What is new is finding the window document under
+the pointer: the grid under the pointer (`EditorState::grid_at`), then that
+grid's document, then the point relative to its inner area and scroll.
 
 ## Plan
 
@@ -175,11 +208,10 @@ Each step can be merged on its own.
    one preview to a list, and draw the side pane through it. Add a planner
    test: a document attached to grid 3 is drawn after grid 3 and before a
    higher float.
-4. **The `mdwin` extension**: the Lua API, events, `MarkdownWindows`, and
-   `fit = 'scroll'`.
-5. **Hover**, behind `markdown_hover`.
-6. **`fit = 'shrink'`**, and the one-line opt-in in slidedeck.nvim.
-7. **Links and the wheel** in window documents.
+4. **The `mdwin` extension**: the Lua API, events and `MarkdownWindows`.
+5. **Links** in window documents.
+6. **Hover**, behind `markdown_hover`, and the opt-in in slidedeck.nvim. Hover
+   ships only with step 5.
 
 Steps 1 to 3 are refactors that make the side preview the first user of the
 new path. User-visible work starts at step 4.
@@ -188,15 +220,8 @@ new path. User-visible work starts at step 4.
 
 - **Text size in hover.** Neovim sizes hover floats for the raw text in the
   cell font. Proportional text at the same size is usually narrower, so it
-  fits, but tables and code blocks can be wider. Start with `scroll` and the
-  editor's text size, and see whether hover needs `shrink` too.
-- **Hover detection.** Wrapping `open_floating_preview` is the least magic
-  approach, but it depends on Neovim's internals. Check what 0.12 and 0.13
-  leave on the float (window or buffer variables) before choosing.
-- **Focused documents.** For a focused window (slides, or hover entered with
-  `K K`), Visual mode and the cursor mean nothing on the rendered text. Hiding
-  the cursor is enough for slides. For hover it may be better to show the raw
-  cells while the window has focus.
+  fits, but tables and code blocks can be wider; they scroll with the
+  window.
 - **Several large documents at once.** The layout is fast for a hover or a
   slide. A plugin that attaches many big windows would queue work on the one
   worker. Revisit if it happens.
