@@ -736,7 +736,20 @@ impl Planner {
             }
         }
 
-        let Some((ox, oy, dy, cursor_row_text)) = cursor_at.filter(|_| !state.busy) else {
+        // Nor under a document drawn over it, as a hover's.
+        let under_doc = || {
+            let at = order.iter().position(|&(id, _, _)| id == cursor.grid)?;
+            let (_, top, left) = order[at];
+            let (row, col) = (top + cursor.row as i64, left + cursor.col as i64);
+            Some(order[at + 1..].iter().any(|&(id, r, c)| {
+                let g = &state.grids[&id];
+                input.docs.iter().any(|d| d.grid == Some(id))
+                    && (r..r + g.height() as i64).contains(&row)
+                    && (c..c + g.width() as i64).contains(&col)
+            }))
+        };
+        let cursor_at = cursor_at.filter(|_| !state.busy && under_doc() != Some(true));
+        let Some((ox, oy, dy, cursor_row_text)) = cursor_at else {
             return fading;
         };
         let row = &state.grids[&cursor.grid].rows[cursor.row];
@@ -1488,6 +1501,34 @@ mod tests {
         // The pane's document is drawn after everything else.
         assert_eq!(drawn.last.len(), 3);
         assert_eq!(drawn.last[1].pictures, Some(1));
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_under_a_document_drawn_over_a_float() {
+        // The float covers rows 3-7, columns 10-29 of the main grid.
+        let frame = Frame::new(editor((4, 12), true));
+        let rects = [Instance::solid(0.0, 0.0, 10.0, 10.0, 0x00ff00)];
+        let docs = [DocInput {
+            grid: Some(FLOAT),
+            rects: &rects,
+            glyphs: &[],
+            area: Rect {
+                x: 100.0,
+                y: 60.0,
+                w: 200.0,
+                h: 100.0,
+            },
+        }];
+        let mut planner = Planner::new(Style::default());
+        let mut input = frame.input(Vec::new(), Instant::now());
+        input.docs = &docs;
+        let drawn = planner.plan(input);
+        assert!(drawn.cursor_quad.is_none() && drawn.cursor_cell.is_none());
+        // Beside it, drawn.
+        let frame = Frame::new(editor((1, 12), true));
+        let mut input = frame.input(Vec::new(), Instant::now());
+        input.docs = &docs;
+        assert!(planner.plan(input).cursor_quad.is_some());
     }
 
     #[test]

@@ -23,3 +23,21 @@ api.nvim_create_autocmd('FileType', {
     end
   end,
 })
+
+-- <C-f> and <C-b> scroll an open hover down and up by half its height, and
+-- are themselves otherwise. A mapping of the user's own on them is kept; to
+-- map other keys, call `_G.nvright_markdown.scroll(nil, rows)`, which
+-- returns false when no hover is open.
+for key, sign in pairs({ ['<C-f>'] = 1, ['<C-b>'] = -1 }) do
+  if vim.fn.maparg(key, 'n') == '' then
+    vim.keymap.set('n', key, function()
+      local md = rawget(_G, 'nvright_markdown')
+      local win = md and md.fit_window()
+      if not win then
+        return key
+      end
+      md.scroll(win, sign * math.max(1, math.floor(api.nvim_win_get_height(win) / 2)))
+      return ''
+    end, { expr = true, desc = 'nvright: scroll the hover' })
+  end
+end

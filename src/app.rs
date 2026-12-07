@@ -1009,6 +1009,12 @@ impl App {
                 let effects = self.pane.click(x, y);
                 self.on_pane(effects);
             }
+            Intent::DocScroll { win, rows } => {
+                if self.windows.scroll(win, rows) {
+                    self.reconcile();
+                    self.request_redraw();
+                }
+            }
             Intent::PreviewScroll { dy } => {
                 let effects = self.pane.wheel(dy);
                 self.on_pane(effects);
